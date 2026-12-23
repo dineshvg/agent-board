@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 BOARD_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BOARD_DIR))
@@ -368,6 +369,177 @@ class McpAndHttpTests(unittest.TestCase):
         self.assertEqual(len(status["agents"]), 1)
         self.assertEqual(len(status["locks"]), 1)
         self.assertEqual(len(status["tasks"]), 1)
+
+
+class InputHandlingTests(unittest.TestCase):
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = BoardStore(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _call(self, name: str, args: dict, **kw) -> tuple[bool, str]:
+        req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}
+        res = handle_jsonrpc(self.store, req, **kw)["result"]
+        return res["isError"], res["content"][0]["text"]
+
+    def _serve(self) -> str:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.store))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}"
+
+    def _stdio(self, lines: list[str], **env_extra: str) -> list[dict]:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_BOARD_")}
+        env.update({"AGENT_BOARD_DIR": self._tmp.name, **env_extra})
+        proc = subprocess.run(
+            [sys.executable, str(BOARD_DIR / "mcp_server.py")],
+            input="".join(line + "\n" for line in lines),
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return [json.loads(line) for line in proc.stdout.splitlines()]
+
+    def test_wrong_argument_types_are_tool_errors(self) -> None:
+        task = {"creator": "a", "title": "t"}
+        for name, args in [
+            ("create_task", {**task, "files": [1]}),
+            ("create_task", {**task, "files": "app.py"}),
+            ("create_task", {**task, "assigned_to": 5}),
+            ("update_task", {"agent": "a", "task_id": 1, "status": "done", "result": 5}),
+            ("claim_task", {"agent": "a", "task_id": 1.5}),
+            ("claim_task", {"agent": "a", "task_id": True}),
+            ("claim_task", {"agent": "a", "task_id": 10**30}),
+            ("heartbeat", {"agent": "a", "branch": {"x": 1}}),
+            ("list_tasks", {"assigned_to": {"x": 1}}),
+        ]:
+            with self.subTest(name=name, args=args):
+                is_error, text = self._call(name, args)
+                self.assertTrue(is_error, text)
+        self.assertEqual(self.store.list_tasks(), [])
+
+    def test_text_numbers_and_optional_nulls_still_work(self) -> None:
+        self.assertFalse(self._call("create_task", {"creator": "a", "title": "t", "assigned_to": None})[0])
+        self.assertFalse(self._call("claim_task", {"agent": "a", "task_id": "1"})[0])
+        self.assertFalse(self._call("lock_resource", {"agent": "a", "resource": "r", "ttl_minutes": "5", "force": None})[0])
+
+    def test_string_false_does_not_force_a_lock(self) -> None:
+        self.store.lock_resource("a", "r")
+        is_error, text = self._call("lock_resource", {"agent": "b", "resource": "r", "force": "false"})
+        self.assertTrue(is_error)
+        self.assertIn("force", text)
+        self.assertEqual(self.store.get_status()["locks"][0]["owner"], "a")
+
+    def test_null_required_argument_is_rejected(self) -> None:
+        is_error, text = self._call("heartbeat", {"agent": None})
+        self.assertTrue(is_error)
+        self.assertIn("agent", text)
+        self.assertEqual(self.store.get_status()["agents"], [])
+
+    def test_non_object_params_do_not_stop_stdio_server(self) -> None:
+        bad = '{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": [1]}'
+        ping = '{"jsonrpc": "2.0", "id": 2, "method": "ping"}'
+        for env in ({}, {"AGENT_BOARD_URL": self._serve()}):
+            with self.subTest(env=env):
+                out = self._stdio([bad, ping], **env)
+                self.assertEqual(out[0]["error"]["code"], -32602)
+                self.assertEqual(out[1]["result"], {})
+
+    def test_rest_uses_the_same_argument_checks(self) -> None:
+        self.store.lock_resource("a", "r")
+        url = self._serve()
+        for path, payload in [
+            ("/api/locks", {"agent": "b", "resource": "r", "force": "false"}),
+            ("/api/locks/release", {"agent": "b", "resource": "r", "force": "false"}),
+            ("/api/tasks", {"creator": "a", "title": "t", "files": [1]}),
+            ("/api/heartbeat", {"agent": None}),
+        ]:
+            with self.subTest(path=path):
+                req = urllib.request.Request(
+                    url + path, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(ctx.exception.code, 400)
+        self.assertEqual(self.store.get_status()["locks"][0]["owner"], "a")
+
+    def test_forwarder_replies_with_errors(self) -> None:
+        out = self._stdio(
+            [
+                '{"jsonrpc": "2.0", "method": "notifications/initialized"}',
+                '{"jsonrpc": "2.0", "id": 7, "method": "ping"}',
+                "not json",
+            ],
+            AGENT_BOARD_URL="http://127.0.0.1:1",
+        )
+        self.assertEqual([(m["id"], m["error"]["code"]) for m in out], [(7, -32000), (None, -32700)])
+
+    def test_project_all_is_read_only(self) -> None:
+        for write in [
+            lambda: self.store.heartbeat("a", project="all"),
+            lambda: self.store.lock_resource("a", "r", project="all"),
+            lambda: self.store.create_task("a", "t", project="all"),
+            lambda: self.store.send_message("a", "all", "hi", project="all"),
+        ]:
+            with self.assertRaises(ValidationError):
+                write()
+        everything = BoardStore(self._tmp.name, default_project="all")
+        with self.assertRaises(ValidationError):
+            everything.heartbeat("a")
+        everything.ack_messages("a", [])
+        handle_jsonrpc(self.store, {"jsonrpc": "2.0", "id": 1, "method": "initialize"}, project_hint="all")
+        self.assertEqual(self.store.get_status(project="all")["agents"], [])
+        self.assertEqual([c["project"] for c in self.store.get_mcp_info(project="all")["clients"]], ["default"])
+
+    def test_allowed_hosts_ignore_ports(self) -> None:
+        with mock.patch.dict(os.environ, {"AGENT_BOARD_ALLOWED_HOSTS": "Board.local:8787, fd00::1, [fd00::2]:80, :9"}):
+            url = self._serve()
+        for host, expected in [
+            ("board.local", 200),
+            ("board.local:1234", 200),
+            ("[fd00::1]:8787", 200),
+            ("[fd00::2]", 200),
+            ("", 403),
+            ("evil.example", 403),
+        ]:
+            with self.subTest(host=host):
+                req = urllib.request.Request(url + "/api/health", headers={"Host": host})
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        code = resp.status
+                except urllib.error.HTTPError as exc:
+                    code = exc.code
+                self.assertEqual(code, expected)
+
+    def test_expired_lock_is_logged_once(self) -> None:
+        self.store.lock_resource("a", "r")
+        with self.store._write_tx() as conn:
+            conn.execute("UPDATE locks SET expires_at = 0")
+        for _ in range(2):
+            with self.assertRaises(NotFoundError):
+                self.store.release_resource("a", "r")
+        self.store.get_status()
+        events = [e for e in self.store.read_events(limit=50) if e["type"] == "lock.expired"]
+        self.assertEqual(len(events), 1)
+
+    def test_direct_stdio_checks_task_project(self) -> None:
+        self.store.create_task("a", "t", project="p1")
+
+        def claim(**extra: object) -> str:
+            params = {"name": "claim_task", "arguments": {"agent": "b", "task_id": 1, **extra}}
+            return json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+
+        out = self._stdio([claim()], AGENT_BOARD_PROJECT="p2")
+        self.assertTrue(out[0]["result"]["isError"])
+        out = self._stdio([claim(project="p1")], AGENT_BOARD_PROJECT="p2")
+        self.assertFalse(out[0]["result"]["isError"])
+
 
 
 if __name__ == "__main__":

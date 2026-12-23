@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import time
 from typing import Any
@@ -13,7 +14,6 @@ from store import (
     VALID_AGENT_STATUSES,
     VALID_MESSAGE_KINDS,
     VALID_TASK_STATUSES,
-    BoardError,
     BoardStore,
     ValidationError,
 )
@@ -209,7 +209,56 @@ def _attach_project_schema() -> None:
 _attach_project_schema()
 
 
+_TYPE_NAMES = {
+    "string": "a string",
+    "integer": "an integer",
+    "number": "a number",
+    "boolean": "true or false",
+    "array": "an array",
+}
+
+
+def _matches_type(value: Any, schema: dict[str, Any]) -> bool:
+    kind = schema["type"]
+    if kind == "string":
+        return isinstance(value, str)
+    if kind == "boolean":
+        return isinstance(value, bool)
+    if kind == "array":
+        return isinstance(value, list) and all(_matches_type(item, schema["items"]) for item in value)
+    # Numbers may arrive as text ("1"), which clients have always been able to send.
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return False
+    try:
+        number = float(value)
+        if kind == "integer":
+            # SQLite integers are signed 64-bit.
+            return number.is_integer() and -(2**63) <= int(value) < 2**63
+    except (ValueError, OverflowError):
+        return False
+    return math.isfinite(number)
+
+
+def _validate_args(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Check arguments against the tool's input schema. Nulls count as not given."""
+    schema = next((t["inputSchema"] for t in TOOLS if t["name"] == name), None)
+    if schema is None:
+        raise ValidationError(f"Unknown tool: {name}")
+    args = {key: value for key, value in args.items() if value is not None}
+    for key in schema.get("required", []):
+        if key not in args:
+            raise ValidationError(f"Missing required argument: {key}")
+    for key, prop in schema["properties"].items():
+        if key in args and not _matches_type(args[key], prop):
+            expected = _TYPE_NAMES[prop["type"]]
+            if prop["type"] == "array":
+                expected += f" of {prop['items']['type']}s"
+            raise ValidationError(f"Argument '{key}' must be {expected}.")
+    return args
+
+
 def call_tool(store: BoardStore, name: str, args: dict[str, Any], default_project: str | None = None) -> Any:
+    args = _validate_args(name, args)
     proj = args.get("project") if args.get("project") not in (None, "") else default_project
     if name == "list_projects":
         return store.list_projects()
@@ -376,6 +425,13 @@ def handle_jsonrpc(
     if msg_id is None:
         return None
 
+    if not isinstance(params, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": -32602, "message": "Invalid params: params must be an object"},
+        }
+
     if method == "initialize":
         requested = str(params.get("protocolVersion", ""))
         version = requested if requested in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0]
@@ -466,7 +522,7 @@ def handle_jsonrpc(
                     "isError": False,
                 },
             }
-        except (BoardError, KeyError, TypeError, ValueError) as exc:
+        except Exception as exc:  # A bad call must not stop the server.
             _safe_record_mcp(
                 store,
                 client_name=c_name,
@@ -496,7 +552,7 @@ def handle_jsonrpc(
     }
 
 
-def serve_stdio(store: BoardStore) -> None:
+def serve_stdio(store: BoardStore, project_hint: str | None = None) -> None:
     session_client_name = "stdio-client"
     for raw_line in sys.stdin:
         line = raw_line.strip()
@@ -516,10 +572,13 @@ def serve_stdio(store: BoardStore) -> None:
         if not isinstance(req, dict):
             continue
         if req.get("method") == "initialize":
-            ci = (req.get("params") or {}).get("clientInfo") or {}
+            params = req.get("params")
+            ci = params.get("clientInfo") if isinstance(params, dict) else None
             if isinstance(ci, dict) and ci.get("name"):
                 session_client_name = str(ci["name"])
-        resp = handle_jsonrpc(store, req, transport="stdio", client_name_hint=session_client_name)
+        resp = handle_jsonrpc(
+            store, req, transport="stdio", client_name_hint=session_client_name, project_hint=project_hint
+        )
         if resp is not None:
             sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
             sys.stdout.flush()

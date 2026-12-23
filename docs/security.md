@@ -22,7 +22,7 @@ These checks protect against web pages open in your browser. The `Host` check co
 
 ## Allowed hosts
 
-`AGENT_BOARD_ALLOWED_HOSTS` adds host names to the loopback names. It is a comma-separated list, read when the server starts. Give names without ports: `board.local`, not `board.local:8787`.
+`AGENT_BOARD_ALLOWED_HOSTS` adds host names to the loopback names. It is a comma-separated list, read when the server starts. A port in an entry is ignored, so `board.local` and `board.local:8787` are the same.
 
 Because `Origin` must start with `http://`, browser requests that carry an `Origin` are refused when they come through an HTTPS front end.
 

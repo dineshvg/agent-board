@@ -22,6 +22,12 @@ from mcp_core import serve_stdio  # noqa: E402
 from store import BoardStore  # noqa: E402
 
 
+def _reply_error(msg_id: object, code: int, message: str) -> None:
+    error = {"code": code, "message": message}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg_id, "error": error}) + "\n")
+    sys.stdout.flush()
+
+
 def _forward_stdio_to_http(base_url: str) -> None:
     endpoint = base_url.rstrip("/") + "/mcp"
     client_hint = os.environ.get("AGENT_BOARD_CLIENT", "stdio-forwarder").strip() or "stdio-forwarder"
@@ -33,11 +39,16 @@ def _forward_stdio_to_http(base_url: str) -> None:
         try:
             parsed = json.loads(line)
             if isinstance(parsed, dict) and parsed.get("method") == "initialize":
-                ci = (parsed.get("params") or {}).get("clientInfo") or {}
+                params = parsed.get("params")
+                ci = params.get("clientInfo") if isinstance(params, dict) else None
                 if isinstance(ci, dict) and ci.get("name"):
                     client_hint = str(ci["name"])
-        except json.JSONDecodeError:
-            pass
+        except json.JSONDecodeError as exc:
+            _reply_error(None, -32700, f"Parse error: {exc}")
+            continue
+        # A message without an id is a notification and never gets a reply.
+        expects_reply = not isinstance(parsed, dict) or parsed.get("id") is not None
+        msg_id = parsed.get("id") if isinstance(parsed, dict) else None
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
@@ -60,11 +71,15 @@ def _forward_stdio_to_http(base_url: str) -> None:
                 if body:
                     sys.stdout.write(body + "\n")
                     sys.stdout.flush()
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace").strip()
-            print(f"HTTP error from {endpoint}: {exc.code} {detail}", file=sys.stderr)
         except Exception as exc:
-            print(f"Error forwarding to {endpoint}: {exc}", file=sys.stderr)
+            if isinstance(exc, urllib.error.HTTPError):
+                detail = exc.read().decode("utf-8", errors="replace").strip()
+                message = f"HTTP error from {endpoint}: {exc.code} {detail}"
+            else:
+                message = f"Error forwarding to {endpoint}: {exc}"
+            print(message, file=sys.stderr)
+            if expects_reply:
+                _reply_error(msg_id, -32000, message)
 
 
 def main() -> int:
@@ -73,7 +88,8 @@ def main() -> int:
         _forward_stdio_to_http(remote_url)
         return 0
     store = BoardStore()
-    serve_stdio(store)
+    # Same scoping as the forwarder, which sends this as X-MCP-Project.
+    serve_stdio(store, project_hint=os.environ.get("AGENT_BOARD_PROJECT", "").strip() or None)
     return 0
 
 

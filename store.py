@@ -85,11 +85,11 @@ class BoardStore:
         self._init_db()
 
     def _resolve_project(self, project: str | None, *, allow_all: bool = False) -> str:
-        if project is None or not str(project).strip():
-            return self.default_project
-        cleaned = str(project).strip()
-        if allow_all and cleaned == "all":
-            return "all"
+        cleaned = str(project or "").strip() or self.default_project
+        if cleaned == "all":
+            if allow_all:
+                return "all"
+            raise ValidationError("Project 'all' is for reading. Name a project to write to.")
         return _validate_identifier(cleaned, "project")
 
     def _connect(self) -> sqlite3.Connection:
@@ -560,8 +560,7 @@ class BoardStore:
                 (proj, resource),
             ).fetchone()
             if not current:
-                for item in expired:
-                    self._append_event("lock.expired", "system", item["project"], item)
+                # Raising rolls the reap back, so the expiry is logged when it is committed.
                 raise NotFoundError(f"Resource '{resource}' is not locked in project '{proj}'.")
             if current["owner"] != agent and not force:
                 raise ConflictError(
@@ -836,7 +835,8 @@ class BoardStore:
                     count += cur.rowcount
                     acked_projects.add(row["project"])
             touch_proj = self.default_project if proj == "all" else proj
-            self._touch_agent(conn, touch_proj, agent, now)
+            if touch_proj != "all":
+                self._touch_agent(conn, touch_proj, agent, now)
         if count:
             event_proj = next(iter(acked_projects)) if len(acked_projects) == 1 else (proj if proj != "all" else self.default_project)
             self._append_event("message.ack", agent, event_proj, {"message_ids": message_ids, "acked": count})
@@ -1028,7 +1028,10 @@ class BoardStore:
         duration_ms: float = 0.0,
         project: str | None = None,
     ) -> None:
-        proj = self._resolve_project(project)
+        # Telemetry from a client scoped to 'all' is filed under the default project.
+        proj = self._resolve_project(project, allow_all=True)
+        if proj == "all":
+            proj = "default" if self.default_project == "all" else self.default_project
         safe_name = (client_name or "unknown").strip()[:80]
         safe_transport = "stdio" if transport == "stdio" else "http"
         safe_key = f"{safe_transport}:{safe_name}"

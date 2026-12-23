@@ -71,7 +71,7 @@ curl -s http://127.0.0.1:8787/mcp \
 
 It has two modes:
 
-- **Forwarding** (`AGENT_BOARD_URL` set): each line is sent to `<AGENT_BOARD_URL>/mcp`. The server owns the database. If the request fails, the forwarder writes the error to stderr and sends the client no reply.
+- **Forwarding** (`AGENT_BOARD_URL` set): each line is sent to `<AGENT_BOARD_URL>/mcp`. The server owns the database. If a request fails, the forwarder writes the error to stderr and answers with JSON-RPC error `-32000`. A line that is not JSON is answered with `-32700`. Notifications get no reply.
 - **Direct** (`AGENT_BOARD_URL` unset): it opens `board.db` in `AGENT_BOARD_DIR` itself. No server is needed.
 
 ### Which database you are using
@@ -89,7 +89,7 @@ Agents, locks, tasks, messages, events and MCP clients belong to a project. The 
 
 Project names are 1-120 characters from `a-z A-Z 0-9 . _ : / @ + -`.
 
-`all` is a query value for `board_status`, `list_tasks`, `check_inbox`, `ack_messages` and `wait_for_message`. Do not use it for anything that writes a new item: `heartbeat`, `lock_resource`, `create_task` and `send_message` store it as a project literally named `all`.
+`all` is a query value for `board_status`, `list_tasks`, `check_inbox`, `ack_messages` and `wait_for_message`. Writing to it (`heartbeat`, `lock_resource`, `release_resource`, `create_task`, `send_message`) is an error, also when it comes from `AGENT_BOARD_PROJECT`.
 
 Use the project `global` by convention for hardware that several repositories share, such as emulators.
 
@@ -101,7 +101,7 @@ Use the project `global` by convention for hardware that several repositories sh
 | `AGENT_BOARD_PROJECT` | `web_server.py`, `mcp_server.py`, `board.py` | `default` | Default project. An invalid name stops the program that opens the database. |
 | `AGENT_BOARD_HOST` | `web_server.py` | `127.0.0.1` | Listen address. `--host` overrides it. |
 | `AGENT_BOARD_PORT` | `web_server.py` | `8787` | Listen port. `--port` overrides it. |
-| `AGENT_BOARD_ALLOWED_HOSTS` | `web_server.py` | empty | Extra host names accepted in the `Host` header, comma-separated, without ports. See [security](security.md#allowed-hosts). |
+| `AGENT_BOARD_ALLOWED_HOSTS` | `web_server.py` | empty | Extra host names accepted in the `Host` header, comma-separated. Ports are ignored. See [security](security.md#allowed-hosts). |
 | `AGENT_BOARD_STDIO_SCRIPT` | `web_server.py` | `mcp_server.py` next to `web_server.py` | Script path shown in the console's stdio snippet. It changes nothing else. |
 | `AGENT_BOARD_URL` | `mcp_server.py` | empty (direct mode) | Server base URL, without `/mcp`. |
 | `AGENT_BOARD_CLIENT` | `mcp_server.py` (forwarding mode) | `stdio-forwarder` | Client name sent until `initialize` supplies `clientInfo.name`. |
