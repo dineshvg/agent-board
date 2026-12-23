@@ -479,6 +479,23 @@ class InputHandlingTests(unittest.TestCase):
         )
         self.assertEqual([(m["id"], m["error"]["code"]) for m in out], [(7, -32000), (None, -32700)])
 
+    def test_project_all_is_read_only(self) -> None:
+        for write in [
+            lambda: self.store.heartbeat("a", project="all"),
+            lambda: self.store.lock_resource("a", "r", project="all"),
+            lambda: self.store.create_task("a", "t", project="all"),
+            lambda: self.store.send_message("a", "all", "hi", project="all"),
+        ]:
+            with self.assertRaises(ValidationError):
+                write()
+        everything = BoardStore(self._tmp.name, default_project="all")
+        with self.assertRaises(ValidationError):
+            everything.heartbeat("a")
+        everything.ack_messages("a", [])
+        handle_jsonrpc(self.store, {"jsonrpc": "2.0", "id": 1, "method": "initialize"}, project_hint="all")
+        self.assertEqual(self.store.get_status(project="all")["agents"], [])
+        self.assertEqual([c["project"] for c in self.store.get_mcp_info(project="all")["clients"]], ["default"])
+
 
 
 if __name__ == "__main__":
