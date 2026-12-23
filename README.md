@@ -67,6 +67,10 @@ Pass `X-MCP-Project: <name>` or `?project=<name>` to scope the default project.
 
 Omit `AGENT_BOARD_URL` to use `AGENT_BOARD_DIR/board.db` directly without running a server.
 
+## Request checks
+
+The server has no authentication. To stop web pages from reaching it through your browser, it rejects requests whose `Host` is not a loopback name, requests with a foreign `Origin`, and `POST` requests that are not `application/json`. To reach the board under another host name, set `AGENT_BOARD_ALLOWED_HOSTS` (comma-separated).
+
 ## Project scoping
 
 All agents, locks, tasks, messages, events, and MCP clients are scoped by `project` (default: `AGENT_BOARD_PROJECT` or `default`). Existing pre-scoping databases migrate automatically on startup.
