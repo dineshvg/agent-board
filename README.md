@@ -34,6 +34,18 @@ Stop the container:
 docker compose down
 ```
 
+## Run the published image
+
+To run without cloning the repository, use the image from Docker Hub instead of Docker Compose (both use port 8787):
+
+```bash
+docker run -d --name agent-board --restart unless-stopped \
+  -p 127.0.0.1:8787:8787 -v agent_board_data:/data \
+  dineshvg/agent-board
+```
+
+Keep the `127.0.0.1:` prefix: the server has no authentication. This volume is separate from the one Docker Compose creates.
+
 ## Run without Docker
 
 ```bash
