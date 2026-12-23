@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+board.db*
+events.jsonl
+test_board.py
+README.md

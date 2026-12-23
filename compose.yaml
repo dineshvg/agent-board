@@ -1,0 +1,21 @@
+name: agent-board
+
+services:
+  agent-board:
+    build: .
+    container_name: agent-board
+    restart: unless-stopped
+    # Bound to localhost only so the board is never exposed on the LAN.
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      AGENT_BOARD_DIR: /data
+      AGENT_BOARD_PROJECT: ${AGENT_BOARD_PROJECT:-default}
+      AGENT_BOARD_HOST: 0.0.0.0
+      AGENT_BOARD_PORT: "8787"
+      AGENT_BOARD_STDIO_SCRIPT: ${AGENT_BOARD_STDIO_SCRIPT:-/app/mcp_server.py}
+    volumes:
+      - agent_board_data:/data
+
+volumes:
+  agent_board_data:

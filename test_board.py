@@ -1,0 +1,336 @@
+"""Unit and integration tests for the local agent board (store, CLI, MCP, HTTP UI)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+BOARD_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BOARD_DIR))
+
+from mcp_core import handle_jsonrpc  # noqa: E402
+from store import BoardStore, ConflictError, NotFoundError, ValidationError  # noqa: E402
+from web_server import make_handler  # noqa: E402
+
+
+class BoardStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = BoardStore(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_heartbeat_and_stale_flag(self) -> None:
+        self.store.heartbeat("agy", status="active", branch="feat/test", summary="Testing")
+        status = self.store.get_status(stale_minutes=15)
+        self.assertEqual(len(status["agents"]), 1)
+        self.assertEqual(status["agents"][0]["name"], "agy")
+        self.assertFalse(status["agents"][0]["stale"])
+
+        # Simulate stale timestamp
+        with self.store._write_tx() as conn:
+            conn.execute("UPDATE agents SET updated_at = ? WHERE name = 'agy'", (time.time() - 3600,))
+        status = self.store.get_status(stale_minutes=15)
+        self.assertTrue(status["agents"][0]["stale"])
+
+    def test_lock_conflict_renewal_release_and_expiry(self) -> None:
+        self.store.lock_resource("claude", "emulator-5554", reason="UI tests", ttl_minutes=60)
+        with self.assertRaises(ConflictError):
+            self.store.lock_resource("agy", "emulator-5554", reason="Release smoke test")
+        # Owner can renew
+        self.store.lock_resource("claude", "emulator-5554", reason="Still running", ttl_minutes=30)
+        # Non-owner cannot release without force
+        with self.assertRaises(ConflictError):
+            self.store.release_resource("agy", "emulator-5554")
+        # Expire lock in DB and verify another agent can acquire it
+        with self.store._write_tx() as conn:
+            conn.execute("UPDATE locks SET expires_at = ? WHERE resource = 'emulator-5554'", (time.time() - 1,))
+        self.store.lock_resource("agy", "emulator-5554", reason="Now free")
+        self.store.release_resource("agy", "emulator-5554")
+        with self.assertRaises(NotFoundError):
+            self.store.release_resource("agy", "emulator-5554")
+
+    def test_task_claim_race_and_lifecycle(self) -> None:
+        task = self.store.create_task("claude", "Smoke-test APK", details="Check R8", files=["app/build.gradle.kts"], assigned_to="agy")
+        tid = task["id"]
+        claimed = self.store.claim_task("agy", tid)
+        self.assertEqual(claimed["status"], "claimed")
+        self.assertEqual(claimed["claimed_by"], "agy")
+        # Idempotent for same agent
+        self.assertEqual(self.store.claim_task("agy", tid)["claimed_by"], "agy")
+        # Blocked for another agent
+        with self.assertRaises(ConflictError):
+            self.store.claim_task("opencode", tid)
+        # Reopen and complete
+        reopened = self.store.update_task("agy", tid, "open")
+        self.assertIsNone(reopened["claimed_by"])
+        self.store.claim_task("opencode", tid)
+        done = self.store.update_task("opencode", tid, "done", result="All good")
+        self.assertEqual(done["status"], "done")
+        self.assertEqual(done["result"], "All good")
+        self.assertEqual(len(self.store.list_tasks(include_closed=False)), 0)
+        self.assertEqual(len(self.store.list_tasks(include_closed=True)), 1)
+
+    def test_messages_broadcast_read_tracking_and_wait(self) -> None:
+        m1 = self.store.send_message("agy", "all", "Board is live", kind="note")
+        self.store.send_message("claude", "agy", "Nice!", reply_to=m1["id"])
+
+        # Broadcast visible to claude and opencode, not back to sender agy
+        self.assertEqual(len(self.store.check_inbox("claude")), 1)
+        self.assertEqual(len(self.store.check_inbox("opencode")), 1)
+        self.assertEqual(len(self.store.check_inbox("agy")), 1)  # only claude->agy
+
+        # Reading for claude does not mark read for opencode
+        self.store.check_inbox("claude", mark_read=True)
+        self.assertEqual(len(self.store.check_inbox("claude")), 0)
+        self.assertEqual(len(self.store.check_inbox("opencode")), 1)
+
+        # wait_for_message wakes when a message arrives from another thread
+        def delayed_send() -> None:
+            time.sleep(0.15)
+            self.store.send_message("opencode", "claude", "Ready for device")
+
+        t = threading.Thread(target=delayed_send)
+        t.start()
+        msgs = self.store.wait_for_message("claude", timeout_seconds=3.0, poll_interval=0.1, mark_read=True)
+        t.join()
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0]["body"], "Ready for device")
+
+        # list_messages shows full feed + read_by
+        feed = self.store.list_messages()
+        self.assertEqual(len(feed), 3)
+        self.assertEqual(len(self.store.read_events(limit=50)), 3)
+
+    def test_validation(self) -> None:
+        with self.assertRaises(ValidationError):
+            self.store.heartbeat("bad agent name with spaces")
+        with self.assertRaises(ValidationError):
+            self.store.send_message("agy", "claude", "   ")
+
+    def test_project_scoping_isolation_and_aggregation(self) -> None:
+        self.store.heartbeat("agy", branch="main", project="repo-a")
+        self.store.heartbeat("agy", branch="dev", project="repo-b")
+
+        # Same resource name can be locked independently in different projects
+        self.store.lock_resource("claude", "checkout:main", reason="Repo A edit", project="repo-a")
+        self.store.lock_resource("opencode", "checkout:main", reason="Repo B edit", project="repo-b")
+
+        self.store.create_task("claude", "Task A", project="repo-a")
+        self.store.create_task("opencode", "Task B", project="repo-b")
+        self.store.send_message("claude", "all", "Msg A", project="repo-a")
+        self.store.send_message("opencode", "all", "Msg B", project="repo-b")
+
+        sa = self.store.get_status(project="repo-a")
+        sb = self.store.get_status(project="repo-b")
+        s_all = self.store.get_status(project="all")
+        self.assertEqual({a["name"] for a in sa["agents"]}, {"agy", "claude"})
+        agy_a = next(a for a in sa["agents"] if a["name"] == "agy")
+        agy_b = next(a for a in sb["agents"] if a["name"] == "agy")
+        self.assertEqual(agy_a["branch"], "main")
+        self.assertEqual({a["name"] for a in sb["agents"]}, {"agy", "opencode"})
+        self.assertEqual(agy_b["branch"], "dev")
+        self.assertEqual(len(s_all["locks"]), 2)
+        self.assertEqual(len(self.store.list_tasks(project="repo-a")), 1)
+        self.assertEqual(len(self.store.list_tasks(project="all")), 2)
+        self.assertEqual(len(self.store.list_messages(project="repo-b")), 1)
+        self.assertEqual(len(self.store.list_messages(project="all")), 2)
+
+        proj_names = {p["name"] for p in self.store.list_projects()["projects"]}
+        self.assertTrue({"repo-a", "repo-b"}.issubset(proj_names))
+
+    def test_legacy_db_migration(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "board.db"
+            conn = sqlite3.connect(db)
+            conn.executescript(
+                """
+                CREATE TABLE agents (
+                    name TEXT PRIMARY KEY, status TEXT NOT NULL, branch TEXT,
+                    worktree TEXT, summary TEXT, updated_at REAL NOT NULL, updated_iso TEXT NOT NULL
+                );
+                CREATE TABLE locks (
+                    resource TEXT PRIMARY KEY, owner TEXT NOT NULL, reason TEXT NOT NULL,
+                    created_at REAL NOT NULL, created_iso TEXT NOT NULL, expires_at REAL NOT NULL, expires_iso TEXT NOT NULL
+                );
+                CREATE TABLE tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, details TEXT NOT NULL,
+                    files_json TEXT NOT NULL, created_by TEXT NOT NULL, assigned_to TEXT, claimed_by TEXT,
+                    status TEXT NOT NULL, result TEXT, created_at REAL NOT NULL, created_iso TEXT NOT NULL,
+                    updated_at REAL NOT NULL, updated_iso TEXT NOT NULL
+                );
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL,
+                    kind TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reply_to INTEGER,
+                    created_at REAL NOT NULL, created_iso TEXT NOT NULL
+                );
+                INSERT INTO agents VALUES ('agy', 'idle', 'main', '/tmp', 'old row', 1000.0, '1970-01-01T00:16:40Z');
+                INSERT INTO messages (sender, recipient, kind, subject, body, created_at, created_iso)
+                    VALUES ('agy', 'all', 'note', '', 'legacy msg', 1000.0, '1970-01-01T00:16:40Z');
+                """
+            )
+            conn.close()
+
+            migrated = BoardStore(tmp, default_project="semantic-file-search")
+            status = migrated.get_status(project="semantic-file-search")
+            self.assertEqual(len(status["agents"]), 1)
+            self.assertEqual(status["agents"][0]["project"], "semantic-file-search")
+            msgs = migrated.list_messages(project="semantic-file-search")
+            self.assertEqual(len(msgs), 1)
+            self.assertEqual(msgs[0]["body"], "legacy msg")
+
+
+class McpAndHttpTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = BoardStore(self._tmp.name)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.store))
+        self.port = self.server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        self._tmp.cleanup()
+
+    def _req(self, path: str, method: str = "GET", payload: dict | None = None) -> tuple[int, str]:
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=data,
+            headers={"Content-Type": "application/json"} if data is not None else {},
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8")
+
+    def test_mcp_core_dispatch(self) -> None:
+        init = handle_jsonrpc(self.store, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
+        self.assertEqual(init["result"]["serverInfo"]["name"], "agent-board")
+        self.assertIsNone(handle_jsonrpc(self.store, {"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        tools = handle_jsonrpc(self.store, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        names = {t["name"] for t in tools["result"]["tools"]}
+        self.assertIn("lock_resource", names)
+        self.assertIn("wait_for_message", names)
+        bad = handle_jsonrpc(self.store, {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "no_such_tool", "arguments": {}}})
+        self.assertTrue(bad["result"]["isError"])
+
+    def test_http_ui_rest_and_mcp(self) -> None:
+        code, html = self._req("/")
+        self.assertEqual(code, 200)
+        self.assertIn("Agent Board", html)
+
+        code, body = self._req("/api/health")
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(body)["ok"])
+
+        code, _ = self._req("/api/messages", "POST", {"sender": "agy", "recipient": "all", "body": "hello ui", "kind": "note"})
+        self.assertEqual(code, 201)
+
+        code, body = self._req("/api/locks", "POST", {"agent": "claude", "resource": "emulator-5554", "reason": "UI test"})
+        self.assertEqual(code, 200)
+
+        code, _ = self._req("/api/locks", "POST", {"agent": "agy", "resource": "emulator-5554", "reason": "conflict"})
+        self.assertEqual(code, 409)
+
+        # HTTP MCP notification -> 202
+        code, _ = self._req("/mcp", "POST", {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.assertEqual(code, 202)
+
+        # HTTP MCP tool call
+        code, body = self._req(
+            "/mcp",
+            "POST",
+            {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "board_status", "arguments": {}}},
+        )
+        self.assertEqual(code, 200)
+        parsed = json.loads(body)
+        status = json.loads(parsed["result"]["content"][0]["text"])
+        self.assertEqual(len(status["locks"]), 1)
+
+        # Stdio MCP forwarding against live HTTP server
+        env = os.environ.copy()
+        env["AGENT_BOARD_URL"] = self.base_url
+        proc = subprocess.run(
+            [sys.executable, str(BOARD_DIR / "mcp_server.py")],
+            input=(
+                json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "clientInfo": {"name": "opencode-test", "version": "1.2.3"},
+                    },
+                })
+                + "\n"
+                + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "check_inbox", "arguments": {"agent": "claude"}}})
+                + "\n"
+            ),
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = [json.loads(line) for line in proc.stdout.strip().splitlines()]
+        self.assertEqual(len(lines), 2)
+        inbox = json.loads(lines[1]["result"]["content"][0]["text"])
+        self.assertEqual(inbox[0]["body"], "hello ui")
+
+        # Verify /api/projects reports project summary
+        code, proj_body = self._req("/api/projects")
+        self.assertEqual(code, 200)
+        proj_info = json.loads(proj_body)
+        self.assertTrue(any(p["name"] == proj_info["default_project"] for p in proj_info["projects"]))
+
+        # Verify /api/mcp reports both HTTP and stdio clients + recent calls
+        code, mcp_body = self._req("/api/mcp")
+        self.assertEqual(code, 200)
+        mcp_info = json.loads(mcp_body)
+        self.assertEqual(mcp_info["server"]["name"], "agent-board")
+        self.assertTrue(len(mcp_info["server"]["tools"]) >= 10)
+        client_keys = {c["client_key"] for c in mcp_info["clients"]}
+        self.assertIn("stdio:opencode-test", client_keys)
+        self.assertTrue(any(k.startswith("http:") for k in client_keys))
+        self.assertTrue(mcp_info["buffered_calls"] >= 3)
+
+    def test_cli_smoke(self) -> None:
+        env = os.environ.copy()
+        env["AGENT_BOARD_DIR"] = self._tmp.name
+        for args in [
+            ["heartbeat", "--agent", "agy", "--status", "active", "--summary", "smoke"],
+            ["lock", "--agent", "agy", "checkout:release"],
+            ["task", "add", "--from", "agy", "Check UI"],
+            ["post", "--from", "agy", "--to", "all", "CLI works"],
+            ["status", "--json"],
+        ]:
+            proc = subprocess.run([sys.executable, str(BOARD_DIR / "board.py"), *args], text=True, capture_output=True, env=env, timeout=10)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        status = json.loads(proc.stdout)
+        self.assertEqual(len(status["agents"]), 1)
+        self.assertEqual(len(status["locks"]), 1)
+        self.assertEqual(len(status["tasks"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

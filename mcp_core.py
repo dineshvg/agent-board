@@ -1,0 +1,525 @@
+"""Shared MCP tool definitions and dispatcher for both stdio and HTTP MCP transports."""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+from typing import Any
+
+from store import (
+    DEFAULT_LOCK_TTL_MINUTES,
+    DEFAULT_STALE_MINUTES,
+    VALID_AGENT_STATUSES,
+    VALID_MESSAGE_KINDS,
+    VALID_TASK_STATUSES,
+    BoardError,
+    BoardStore,
+    ValidationError,
+)
+
+SERVER_INFO = {"name": "agent-board", "version": "1.0.0"}
+SUPPORTED_PROTOCOLS = ("2025-03-26", "2024-11-05")
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "list_projects",
+        "description": "List known projects/namespaces on this board with counts of agents, locks, open tasks, messages, and MCP clients.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "board_status",
+        "description": "Get current agent heartbeats (with stale flag and unread counts), active resource locks, and open tasks.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "stale_minutes": {"type": "integer", "default": DEFAULT_STALE_MINUTES},
+                "include_closed_tasks": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "heartbeat",
+        "description": "Register or update an agent's active status, branch, worktree, and summary.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["agent"],
+            "properties": {
+                "agent": {"type": "string", "description": "Canonical agent ID (e.g. agy, claude, opencode, copilot)."},
+                "status": {"type": "string", "enum": list(VALID_AGENT_STATUSES), "default": "active"},
+                "branch": {"type": "string"},
+                "worktree": {"type": "string"},
+                "summary": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "lock_resource",
+        "description": "Atomically acquire or renew a TTL lock on a resource (e.g. emulator-5554, device:pixel-6-pro, checkout:main, path:app/chat/).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["agent", "resource"],
+            "properties": {
+                "agent": {"type": "string"},
+                "resource": {"type": "string"},
+                "reason": {"type": "string", "default": ""},
+                "ttl_minutes": {"type": "integer", "default": DEFAULT_LOCK_TTL_MINUTES},
+                "force": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "release_resource",
+        "description": "Release a lock held by this agent.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["agent", "resource"],
+            "properties": {
+                "agent": {"type": "string"},
+                "resource": {"type": "string"},
+                "force": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "create_task",
+        "description": "Post a task or handoff to the shared task queue.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["creator", "title"],
+            "properties": {
+                "creator": {"type": "string"},
+                "title": {"type": "string"},
+                "details": {"type": "string", "default": ""},
+                "files": {"type": "array", "items": {"type": "string"}},
+                "assigned_to": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "claim_task",
+        "description": "Atomically claim an open task by ID so two agents cannot grab the same task.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["agent", "task_id"],
+            "properties": {
+                "agent": {"type": "string"},
+                "task_id": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "update_task",
+        "description": "Update a task's status (open, claimed, blocked, done, cancelled) and optional result summary.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["agent", "task_id", "status"],
+            "properties": {
+                "agent": {"type": "string"},
+                "task_id": {"type": "integer"},
+                "status": {"type": "string", "enum": list(VALID_TASK_STATUSES)},
+                "result": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "list_tasks",
+        "description": "List tasks filtered by status or assignee.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": list(VALID_TASK_STATUSES)},
+                "assigned_to": {"type": "string"},
+                "include_closed": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "send_message",
+        "description": "Send a message to a specific agent or 'all'.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["sender", "recipient", "body"],
+            "properties": {
+                "sender": {"type": "string"},
+                "recipient": {"type": "string", "description": "Agent ID or 'all'."},
+                "body": {"type": "string"},
+                "subject": {"type": "string", "default": ""},
+                "kind": {"type": "string", "enum": list(VALID_MESSAGE_KINDS), "default": "note"},
+                "reply_to": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "check_inbox",
+        "description": "Check unread (or all) messages addressed to an agent or 'all'.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["agent"],
+            "properties": {
+                "agent": {"type": "string"},
+                "unread_only": {"type": "boolean", "default": True},
+                "limit": {"type": "integer", "default": 50},
+                "mark_read": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "ack_messages",
+        "description": "Mark one or more message IDs as read for an agent.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["agent", "message_ids"],
+            "properties": {
+                "agent": {"type": "string"},
+                "message_ids": {"type": "array", "items": {"type": "integer"}},
+            },
+        },
+    },
+    {
+        "name": "wait_for_message",
+        "description": "Block up to timeout_seconds until an unread message arrives for the agent.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["agent"],
+            "properties": {
+                "agent": {"type": "string"},
+                "timeout_seconds": {"type": "number", "default": 30},
+                "mark_read": {"type": "boolean", "default": False},
+            },
+        },
+    },
+]
+
+
+def _attach_project_schema() -> None:
+    for tool in TOOLS:
+        if tool["name"] == "list_projects":
+            continue
+        props = tool["inputSchema"].setdefault("properties", {})
+        props.setdefault(
+            "project",
+            {
+                "type": "string",
+                "description": "Optional project namespace (defaults to server AGENT_BOARD_PROJECT; read tools also accept 'all').",
+            },
+        )
+
+
+_attach_project_schema()
+
+
+def call_tool(store: BoardStore, name: str, args: dict[str, Any], default_project: str | None = None) -> Any:
+    proj = args.get("project") if args.get("project") not in (None, "") else default_project
+    if name == "list_projects":
+        return store.list_projects()
+    if name == "board_status":
+        return store.get_status(
+            stale_minutes=int(args.get("stale_minutes", DEFAULT_STALE_MINUTES)),
+            include_closed_tasks=bool(args.get("include_closed_tasks", False)),
+            project=proj,
+        )
+    if name == "heartbeat":
+        return store.heartbeat(
+            agent=str(args["agent"]),
+            status=str(args.get("status", "active")),
+            branch=args.get("branch"),
+            worktree=args.get("worktree"),
+            summary=args.get("summary"),
+            project=proj,
+        )
+    if name == "lock_resource":
+        return store.lock_resource(
+            agent=str(args["agent"]),
+            resource=str(args["resource"]),
+            reason=str(args.get("reason", "")),
+            ttl_minutes=int(args.get("ttl_minutes", DEFAULT_LOCK_TTL_MINUTES)),
+            force=bool(args.get("force", False)),
+            project=proj,
+        )
+    if name == "release_resource":
+        return store.release_resource(
+            agent=str(args["agent"]),
+            resource=str(args["resource"]),
+            force=bool(args.get("force", False)),
+            project=proj,
+        )
+    if name == "create_task":
+        return store.create_task(
+            creator=str(args["creator"]),
+            title=str(args["title"]),
+            details=str(args.get("details", "")),
+            files=list(args.get("files") or []),
+            assigned_to=args.get("assigned_to"),
+            project=proj,
+        )
+    if name == "claim_task":
+        return store.claim_task(
+            agent=str(args["agent"]),
+            task_id=int(args["task_id"]),
+            project=proj,
+        )
+    if name == "update_task":
+        return store.update_task(
+            agent=str(args["agent"]),
+            task_id=int(args["task_id"]),
+            status=str(args["status"]),
+            result=args.get("result"),
+            project=proj,
+        )
+    if name == "list_tasks":
+        return store.list_tasks(
+            status=args.get("status"),
+            assigned_to=args.get("assigned_to"),
+            include_closed=bool(args.get("include_closed", False)),
+            project=proj,
+        )
+    if name == "send_message":
+        return store.send_message(
+            sender=str(args["sender"]),
+            recipient=str(args["recipient"]),
+            body=str(args["body"]),
+            subject=str(args.get("subject", "")),
+            kind=str(args.get("kind", "note")),
+            reply_to=int(args["reply_to"]) if args.get("reply_to") is not None else None,
+            project=proj,
+        )
+    if name == "check_inbox":
+        return store.check_inbox(
+            agent=str(args["agent"]),
+            unread_only=bool(args.get("unread_only", True)),
+            limit=int(args.get("limit", 50)),
+            mark_read=bool(args.get("mark_read", False)),
+            project=proj,
+        )
+    if name == "ack_messages":
+        acked = store.ack_messages(
+            agent=str(args["agent"]),
+            message_ids=[int(x) for x in args["message_ids"]],
+            project=proj,
+        )
+        return {"acked": acked}
+    if name == "wait_for_message":
+        return store.wait_for_message(
+            agent=str(args["agent"]),
+            timeout_seconds=float(args.get("timeout_seconds", 30)),
+            mark_read=bool(args.get("mark_read", False)),
+            project=proj,
+        )
+    raise ValidationError(f"Unknown tool: {name}")
+
+
+def _extract_agent_hint(args: dict[str, Any]) -> str | None:
+    for key in ("agent", "sender", "creator", "recipient", "assigned_to"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip() and val.strip() != "all":
+            return val.strip()[:64]
+    return None
+
+
+def _safe_record_mcp(
+    store: BoardStore,
+    *,
+    client_name: str,
+    client_version: str,
+    transport: str,
+    protocol_version: str,
+    method: str,
+    tool_name: str | None,
+    agent_hint: str | None,
+    is_error: bool,
+    duration_ms: float,
+    project: str | None = None,
+) -> None:
+    try:
+        store.record_mcp_activity(
+            client_name=client_name,
+            client_version=client_version,
+            transport=transport,
+            protocol_version=protocol_version,
+            method=method,
+            tool_name=tool_name,
+            agent_hint=agent_hint,
+            is_error=is_error,
+            duration_ms=duration_ms,
+            project=project,
+        )
+    except Exception:
+        # Telemetry must never break MCP tool responses.
+        pass
+
+
+def handle_jsonrpc(
+    store: BoardStore,
+    req: dict[str, Any],
+    *,
+    transport: str = "http",
+    client_name_hint: str = "",
+    project_hint: str | None = None,
+) -> dict[str, Any] | None:
+    """Handle one JSON-RPC 2.0 MCP message. Returns None for notifications."""
+    msg_id = req.get("id")
+    method = req.get("method")
+    params = req.get("params") or {}
+    t0 = time.monotonic()
+
+    if not isinstance(method, str):
+        if msg_id is None:
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": -32600, "message": "Invalid Request: missing method"},
+        }
+
+    # Notifications have no id and must not produce a response.
+    if msg_id is None:
+        return None
+
+    if method == "initialize":
+        requested = str(params.get("protocolVersion", ""))
+        version = requested if requested in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0]
+        client_info = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+        c_name = str(client_info.get("name") or client_name_hint or "unknown")
+        c_ver = str(client_info.get("version") or "")
+        _safe_record_mcp(
+            store,
+            client_name=c_name,
+            client_version=c_ver,
+            transport=transport,
+            protocol_version=version,
+            method=method,
+            tool_name=None,
+            agent_hint=None,
+            is_error=False,
+            duration_ms=(time.monotonic() - t0) * 1000.0,
+            project=project_hint,
+        )
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": version,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": SERVER_INFO,
+                "instructions": (
+                    "Shared project-scoped coordination board for local agents (agy, claude, opencode, copilot). "
+                    "Pass optional 'project' to scope operations to a repo (or 'global' for shared hardware locks). "
+                    "Use board_status / check_inbox before overlapping work, lock_resource for shared "
+                    "devices or checkouts, claim_task for delegated work, and send_message to communicate."
+                ),
+            },
+        }
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+
+    if method == "tools/list":
+        _safe_record_mcp(
+            store,
+            client_name=client_name_hint or "unknown",
+            client_version="",
+            transport=transport,
+            protocol_version="",
+            method=method,
+            tool_name=None,
+            agent_hint=None,
+            is_error=False,
+            duration_ms=(time.monotonic() - t0) * 1000.0,
+            project=project_hint,
+        )
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}}
+
+    if method == "tools/call":
+        tool_name = str(params.get("name", ""))
+        tool_args = params.get("arguments") or {}
+        if not isinstance(tool_args, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32602, "message": "Invalid params: arguments must be an object"},
+            }
+        agent_hint = _extract_agent_hint(tool_args)
+        eff_proj = tool_args.get("project") if tool_args.get("project") not in (None, "") else project_hint
+        record_proj = None if eff_proj == "all" else eff_proj
+        c_name = client_name_hint or (f"agent:{agent_hint}" if agent_hint else "unknown")
+        try:
+            payload = call_tool(store, tool_name, tool_args, default_project=project_hint)
+            _safe_record_mcp(
+                store,
+                client_name=c_name,
+                client_version="",
+                transport=transport,
+                protocol_version="",
+                method=method,
+                tool_name=tool_name,
+                agent_hint=agent_hint,
+                is_error=False,
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+                project=record_proj,
+            )
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(payload, indent=2, ensure_ascii=False)}],
+                    "isError": False,
+                },
+            }
+        except (BoardError, KeyError, TypeError, ValueError) as exc:
+            _safe_record_mcp(
+                store,
+                client_name=c_name,
+                client_version="",
+                transport=transport,
+                protocol_version="",
+                method=method,
+                tool_name=tool_name,
+                agent_hint=agent_hint,
+                is_error=True,
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+                project=record_proj,
+            )
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "content": [{"type": "text", "text": f"Error: {exc}"}],
+                    "isError": True,
+                },
+            }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def serve_stdio(store: BoardStore) -> None:
+    session_client_name = "stdio-client"
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError as exc:
+            err = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"Parse error: {exc}"},
+            }
+            sys.stdout.write(json.dumps(err) + "\n")
+            sys.stdout.flush()
+            continue
+        if not isinstance(req, dict):
+            continue
+        if req.get("method") == "initialize":
+            ci = (req.get("params") or {}).get("clientInfo") or {}
+            if isinstance(ci, dict) and ci.get("name"):
+                session_client_name = str(ci["name"])
+        resp = handle_jsonrpc(store, req, transport="stdio", client_name_hint=session_client_name)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()

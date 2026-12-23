@@ -1,0 +1,1915 @@
+#!/usr/bin/env python3
+"""Zero-dependency HTTP server providing:
+- Google Cloud-styled web console UI (GET /)
+- JSON REST API (/api/*, including GET /api/mcp)
+- HTTP MCP endpoint (POST /mcp) with live client/tool telemetry
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.parse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from mcp_core import SERVER_INFO, SUPPORTED_PROTOCOLS, TOOLS, handle_jsonrpc  # noqa: E402
+from store import (  # noqa: E402
+    DEFAULT_LOCK_TTL_MINUTES,
+    DEFAULT_STALE_MINUTES,
+    ConflictError,
+    BoardStore,
+    NotFoundError,
+    ValidationError,
+)
+
+MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
+_TASK_ACTION_RE = re.compile(r"^/api/tasks/(\d+)/(claim|update)$")
+
+DASHBOARD_HTML = r"""<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Agent Board — Console</title>
+  <style>
+    :root {
+      --bg: #f8f9fa;
+      --surface: #ffffff;
+      --surface-alt: #f1f3f4;
+      --hover: #f5f7f9;
+      --border: #dadce0;
+      --border-subtle: #e8eaed;
+      --text: #202124;
+      --text-secondary: #5f6368;
+      --text-muted: #80868b;
+      --primary: #1a73e8;
+      --primary-hover: #1765cc;
+      --primary-soft: #e8f0fe;
+      --primary-text: #1967d2;
+      --ok: #137333;
+      --ok-soft: #e6f4ea;
+      --warn: #b06000;
+      --warn-soft: #fef7e0;
+      --err: #c5221f;
+      --err-soft: #fce8e6;
+      --code-bg: #f1f3f4;
+      --shadow-sm: 0 1px 2px rgba(60, 64, 67, 0.12), 0 1px 3px 1px rgba(60, 64, 67, 0.06);
+      --snackbar-bg: #323232;
+      --snackbar-text: #f8f9fa;
+      --font-sans: "Google Sans", "Roboto", -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+      --font-mono: "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --topbar-h: 48px;
+      --nav-w: 236px;
+    }
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #17181b;
+      --surface: #202124;
+      --surface-alt: #292a2d;
+      --hover: #2d2e31;
+      --border: #3c4043;
+      --border-subtle: #323539;
+      --text: #e8eaed;
+      --text-secondary: #bdc1c6;
+      --text-muted: #9aa0a6;
+      --primary: #8ab4f8;
+      --primary-hover: #aecbfa;
+      --primary-soft: rgba(138, 180, 248, 0.16);
+      --primary-text: #8ab4f8;
+      --ok: #81c995;
+      --ok-soft: rgba(129, 201, 149, 0.16);
+      --warn: #fdd663;
+      --warn-soft: rgba(253, 214, 99, 0.16);
+      --err: #f28b82;
+      --err-soft: rgba(242, 139, 130, 0.16);
+      --code-bg: #292a2d;
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+      --snackbar-bg: #e8eaed;
+      --snackbar-text: #202124;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      font-size: 13px;
+      color: var(--text);
+      background: var(--bg);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Top App Bar (Google Cloud style) */
+    .topbar {
+      position: fixed;
+      top: 0; left: 0; right: 0;
+      height: var(--topbar-h);
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 12px;
+      gap: 12px;
+      z-index: 30;
+    }
+    .topbar-left, .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .icon-btn {
+      width: 32px; height: 32px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 50%;
+      border: 0;
+      background: transparent;
+      color: var(--text-secondary);
+      cursor: pointer;
+      padding: 0;
+    }
+    .icon-btn:hover { background: var(--surface-alt); color: var(--text); }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 16px;
+      font-weight: 500;
+      color: var(--text);
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      padding-right: 6px;
+    }
+    .project-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 10px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 500;
+      white-space: nowrap;
+    }
+    .search-wrap {
+      flex: 1 1 320px;
+      max-width: 520px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      height: 34px;
+      padding: 0 12px;
+      border-radius: 4px;
+      background: var(--surface-alt);
+      border: 1px solid transparent;
+    }
+    .search-wrap:focus-within {
+      background: var(--surface);
+      border-color: var(--primary);
+      box-shadow: 0 0 0 1px var(--primary);
+    }
+    .search-wrap input {
+      border: 0;
+      outline: 0;
+      background: transparent;
+      color: var(--text);
+      font: inherit;
+      font-size: 13px;
+      width: 100%;
+    }
+    .sync-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      padding: 0 4px;
+    }
+    .dot {
+      width: 8px; height: 8px;
+      border-radius: 50%;
+      background: var(--text-muted);
+      display: inline-block;
+      flex: 0 0 auto;
+    }
+    .dot.ok { background: var(--ok); }
+    .dot.warn { background: var(--warn); }
+    .dot.err { background: var(--err); }
+
+    /* Shell layout */
+    .shell {
+      display: flex;
+      padding-top: var(--topbar-h);
+      min-height: 100%;
+    }
+    .sidenav {
+      position: fixed;
+      top: var(--topbar-h);
+      bottom: 0;
+      left: 0;
+      width: var(--nav-w);
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      overflow-y: auto;
+      padding: 8px 0 24px;
+      z-index: 20;
+      transition: transform 0.16s ease;
+    }
+    body.nav-collapsed .sidenav { transform: translateX(-100%); }
+    .nav-group-label {
+      padding: 12px 16px 6px;
+      font-size: 11px;
+      font-weight: 500;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+    }
+    .nav-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      width: 100%;
+      height: 36px;
+      padding: 0 16px;
+      border: 0;
+      background: transparent;
+      color: var(--text);
+      font: inherit;
+      font-size: 13px;
+      font-weight: 450;
+      text-align: left;
+      cursor: pointer;
+    }
+    .nav-item:hover { background: var(--hover); }
+    .nav-item.active {
+      background: var(--primary-soft);
+      color: var(--primary-text);
+      font-weight: 500;
+    }
+    .nav-item-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+    .nav-count {
+      font-size: 11px;
+      font-family: var(--font-mono);
+      color: var(--text-secondary);
+      background: var(--surface-alt);
+      padding: 1px 6px;
+      border-radius: 10px;
+    }
+    .nav-item.active .nav-count {
+      background: rgba(26, 115, 232, 0.14);
+      color: var(--primary-text);
+    }
+    .nav-divider {
+      height: 1px;
+      background: var(--border-subtle);
+      margin: 8px 0;
+    }
+
+    .content {
+      flex: 1;
+      min-width: 0;
+      margin-left: var(--nav-w);
+      transition: margin-left 0.16s ease;
+    }
+    body.nav-collapsed .content { margin-left: 0; }
+    .page-header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .page-header h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 400;
+      letter-spacing: -0.01em;
+    }
+    .page-header .sub {
+      font-size: 12px;
+      color: var(--text-secondary);
+      margin-top: 2px;
+    }
+    .page-body {
+      padding: 16px 24px 40px;
+      max-width: 1400px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    /* Controls & buttons */
+    select, input[type="text"], input[type="number"], textarea {
+      font: inherit;
+      font-size: 13px;
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 6px 10px;
+    }
+    select:focus, input[type="text"]:focus, input[type="number"]:focus, textarea:focus {
+      outline: none;
+      border-color: var(--primary);
+      box-shadow: 0 0 0 1px var(--primary);
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 14px;
+      border-radius: 4px;
+      border: 1px solid transparent;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn-primary {
+      background: var(--primary);
+      color: #fff;
+    }
+    html[data-theme="dark"] .btn-primary { color: #17181b; }
+    .btn-primary:hover { background: var(--primary-hover); }
+    .btn-outlined {
+      background: var(--surface);
+      color: var(--primary-text);
+      border-color: var(--border);
+    }
+    .btn-outlined:hover { background: var(--hover); }
+    .btn-text {
+      background: transparent;
+      color: var(--primary-text);
+      padding: 0 8px;
+      height: 26px;
+      font-size: 12px;
+    }
+    .btn-text:hover { background: var(--primary-soft); }
+    .btn-text.danger { color: var(--err); }
+    .btn-text.danger:hover { background: var(--err-soft); }
+
+    /* Cards & Grid */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px;
+    }
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 14px 16px;
+    }
+    .kpi-label {
+      font-size: 12px;
+      color: var(--text-secondary);
+      font-weight: 500;
+    }
+    .kpi-value {
+      font-size: 24px;
+      font-weight: 400;
+      margin: 4px 0 2px;
+      letter-spacing: -0.02em;
+    }
+    .kpi-sub { font-size: 11px; color: var(--text-muted); }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    @media (max-width: 1024px) {
+      .two-col { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 780px) {
+      .sidenav { box-shadow: var(--shadow-sm); }
+      .content { margin-left: 0; }
+      .project-pill, .search-wrap { display: none; }
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      overflow: hidden;
+    }
+    .panel-header {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .panel-title {
+      font-size: 14px;
+      font-weight: 500;
+      margin: 0;
+    }
+    .panel-body { padding: 14px 16px; }
+
+    /* GCP Data Tables */
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th {
+      text-align: left;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      background: var(--surface);
+      padding: 9px 14px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    td {
+      padding: 9px 14px;
+      border-bottom: 1px solid var(--border-subtle);
+      vertical-align: top;
+    }
+    tr:last-child td { border-bottom: 0; }
+    tbody tr:hover td { background: var(--hover); }
+    .mono { font-family: var(--font-mono); font-size: 12px; }
+    .muted { color: var(--text-secondary); }
+    .truncate {
+      max-width: 340px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* Pills & chips */
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 500;
+      padding: 2px 8px;
+      border-radius: 12px;
+      white-space: nowrap;
+      background: var(--surface-alt);
+      color: var(--text-secondary);
+    }
+    .pill.ok { background: var(--ok-soft); color: var(--ok); }
+    .pill.warn { background: var(--warn-soft); color: var(--warn); }
+    .pill.err { background: var(--err-soft); color: var(--err); }
+    .pill.primary { background: var(--primary-soft); color: var(--primary-text); }
+
+    .chip-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .chip {
+      height: 26px;
+      padding: 0 10px;
+      border-radius: 13px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-secondary);
+      font: inherit;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .chip.active {
+      background: var(--primary-soft);
+      border-color: transparent;
+      color: var(--primary-text);
+      font-weight: 500;
+    }
+
+    /* TTL progress bar */
+    .ttl-bar {
+      width: 84px;
+      height: 4px;
+      border-radius: 2px;
+      background: var(--surface-alt);
+      overflow: hidden;
+      margin-top: 4px;
+    }
+    .ttl-fill {
+      height: 100%;
+      background: var(--primary);
+    }
+
+    /* Forms */
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      gap: 10px;
+      padding: 12px 16px;
+      background: var(--bg);
+      border-top: 1px solid var(--border-subtle);
+    }
+    .c2 { grid-column: span 2; }
+    .c3 { grid-column: span 3; }
+    .c4 { grid-column: span 4; }
+    .c6 { grid-column: span 6; }
+    .c8 { grid-column: span 8; }
+    .c10 { grid-column: span 10; }
+    .c12 { grid-column: span 12; }
+    @media (max-width: 780px) {
+      .c2, .c3, .c4, .c6, .c8, .c10 { grid-column: span 12; }
+    }
+
+    /* Code blocks */
+    .code-card {
+      border: 1px solid var(--border-subtle);
+      border-radius: 4px;
+      overflow: hidden;
+    }
+    .code-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 12px;
+      background: var(--surface-alt);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+    }
+    pre.code {
+      margin: 0;
+      padding: 10px 12px;
+      background: var(--code-bg);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      overflow-x: auto;
+      line-height: 1.5;
+    }
+
+    /* KV metadata */
+    .kv-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+    }
+    .kv-label { font-size: 11px; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.04em; }
+    .kv-value { font-family: var(--font-mono); font-size: 12px; margin-top: 3px; word-break: break-all; }
+
+    /* Messages feed */
+    .msg-item {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .msg-item:last-child { border-bottom: 0; }
+    .msg-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .msg-body { white-space: pre-wrap; font-size: 13px; line-height: 1.5; }
+
+    .empty {
+      padding: 20px 16px;
+      color: var(--text-secondary);
+      font-size: 13px;
+      text-align: center;
+    }
+    .view { display: none; }
+    .view.active { display: flex; flex-direction: column; gap: 16px; }
+
+    .snackbar {
+      position: fixed;
+      left: 20px;
+      bottom: 20px;
+      padding: 10px 16px;
+      border-radius: 4px;
+      background: var(--snackbar-bg);
+      color: var(--snackbar-text);
+      font-size: 13px;
+      box-shadow: var(--shadow-sm);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.15s ease;
+      z-index: 50;
+    }
+    .snackbar.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <button class="icon-btn" id="nav-toggle" type="button" title="Toggle navigation" aria-label="Toggle navigation">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M3 6h18v2H3V6zm0 5h18v2H3v-2zm0 5h18v2H3v-2z"/></svg>
+      </button>
+      <div class="brand">
+        <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="2" y="3" width="9" height="8" rx="1.5" fill="#4285F4"/>
+          <rect x="13" y="3" width="9" height="5" rx="1.5" fill="#34A853"/>
+          <rect x="13" y="10" width="9" height="11" rx="1.5" fill="#FBBC04"/>
+          <rect x="2" y="13" width="9" height="8" rx="1.5" fill="#EA4335"/>
+        </svg>
+        <span>Agent Board</span>
+      </div>
+      <select class="project-pill" id="project-select" aria-label="Select project" title="Project scope" style="padding:0 8px; cursor:pointer;">
+        <option value="all">All projects</option>
+      </select>
+    </div>
+
+    <div class="search-wrap">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color: var(--text-muted); flex:0 0 auto;"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input id="global-search" type="search" placeholder="Filter agents, locks, tasks, messages, MCP calls..." />
+    </div>
+
+    <div class="topbar-right">
+      <select id="agent-filter" aria-label="Filter by agent">
+        <option value="all">All agents</option>
+      </select>
+      <label class="sync-chip" title="Auto-refresh every 3s">
+        <span class="dot ok" id="conn-dot"></span>
+        <input type="checkbox" id="auto-refresh" checked />
+        <span>Live</span>
+      </label>
+      <button class="icon-btn" id="refresh-btn" type="button" title="Refresh" aria-label="Refresh">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+      </button>
+      <button class="icon-btn" id="theme-toggle" type="button" title="Toggle light/dark theme" aria-label="Toggle theme">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="shell">
+    <nav class="sidenav" aria-label="Main navigation">
+      <div class="nav-group-label">Coordination</div>
+      <button class="nav-item active" data-view="overview" type="button">
+        <span class="nav-item-left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
+          Overview
+        </span>
+      </button>
+      <button class="nav-item" data-view="agents" type="button">
+        <span class="nav-item-left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 20c1.5-4 14.5-4 16 0"/></svg>
+          Agents
+        </span>
+        <span class="nav-count" id="nav-agents">0</span>
+      </button>
+      <button class="nav-item" data-view="mcp" type="button">
+        <span class="nav-item-left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="6" rx="1"/><rect x="3" y="14" width="18" height="6" rx="1"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="17" r="1"/></svg>
+          MCP &amp; Clients
+        </span>
+        <span class="nav-count" id="nav-mcp">0</span>
+      </button>
+      <div class="nav-divider"></div>
+      <div class="nav-group-label">Resources</div>
+      <button class="nav-item" data-view="locks" type="button">
+        <span class="nav-item-left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+          Resource Locks
+        </span>
+        <span class="nav-count" id="nav-locks">0</span>
+      </button>
+      <button class="nav-item" data-view="tasks" type="button">
+        <span class="nav-item-left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+          Tasks
+        </span>
+        <span class="nav-count" id="nav-tasks">0</span>
+      </button>
+      <button class="nav-item" data-view="messages" type="button">
+        <span class="nav-item-left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          Messages
+        </span>
+        <span class="nav-count" id="nav-messages">0</span>
+      </button>
+      <div class="nav-divider"></div>
+      <div class="nav-group-label">Operations</div>
+      <button class="nav-item" data-view="events" type="button">
+        <span class="nav-item-left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+          Audit Log
+        </span>
+      </button>
+    </nav>
+
+    <main class="content">
+      <div class="page-header">
+        <div>
+          <h1 id="page-title">Overview</h1>
+          <div class="sub" id="page-subtitle">Connecting to coordination server...</div>
+        </div>
+        <div class="chip-row">
+          <label class="muted" style="font-size:12px; display:inline-flex; align-items:center; gap:5px;">
+            <input type="checkbox" id="show-closed" /> Show closed tasks
+          </label>
+        </div>
+      </div>
+
+      <div class="page-body">
+        <!-- OVERVIEW -->
+        <div class="view active" id="view-overview">
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label">Active agents</div>
+              <div class="kpi-value" id="kpi-agents">0</div>
+              <div class="kpi-sub" id="kpi-agents-sub">0 registered</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">MCP clients seen</div>
+              <div class="kpi-value" id="kpi-mcp">0</div>
+              <div class="kpi-sub" id="kpi-mcp-sub">0 recent calls</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Active resource locks</div>
+              <div class="kpi-value" id="kpi-locks">0</div>
+              <div class="kpi-sub">TTL-backed atomic locks</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Open / active tasks</div>
+              <div class="kpi-value" id="kpi-tasks">0</div>
+              <div class="kpi-sub" id="kpi-tasks-sub">0 total shown</div>
+            </div>
+          </div>
+
+          <div class="two-col">
+            <section class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">Registered agents</h2>
+                <button class="btn btn-text" type="button" data-goto="agents">View all</button>
+              </div>
+              <div class="table-wrap" id="ov-agents"></div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">MCP server &amp; connected clients</h2>
+                <button class="btn btn-text" type="button" data-goto="mcp">Open MCP &amp; Clients</button>
+              </div>
+              <div class="table-wrap" id="ov-mcp"></div>
+            </section>
+          </div>
+
+          <div class="two-col">
+            <section class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">Resource locks</h2>
+                <button class="btn btn-text" type="button" data-goto="locks">Manage</button>
+              </div>
+              <div class="table-wrap" id="ov-locks"></div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">Recent messages</h2>
+                <button class="btn btn-text" type="button" data-goto="messages">View feed</button>
+              </div>
+              <div id="ov-messages"></div>
+            </section>
+          </div>
+        </div>
+
+        <!-- AGENTS -->
+        <div class="view" id="view-agents">
+          <section class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Agents</h2>
+              <span class="muted" style="font-size:12px;">Heartbeat staleness threshold: 15 min</span>
+            </div>
+            <div class="table-wrap" id="agents-table"></div>
+          </section>
+        </div>
+
+        <!-- MCP & CLIENTS -->
+        <div class="view" id="view-mcp">
+          <section class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">MCP Server Details</h2>
+              <span class="pill ok">Healthy</span>
+            </div>
+            <div class="panel-body">
+              <div class="kv-grid" id="mcp-server-kv"></div>
+            </div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Connected MCP Clients</h2>
+              <span class="muted" style="font-size:12px;">Tracked automatically on initialize, tools/list, and tools/call</span>
+            </div>
+            <div class="table-wrap" id="mcp-clients-table"></div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Recent MCP Activity</h2>
+              <span class="muted" style="font-size:12px;" id="mcp-calls-meta">Last 50 calls (200 buffered)</span>
+            </div>
+            <div class="table-wrap" id="mcp-calls-table"></div>
+          </section>
+
+          <div class="two-col">
+            <section class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">Connect via HTTP MCP</h2>
+              </div>
+              <div class="panel-body">
+                <div class="code-card">
+                  <div class="code-card-head">
+                    <span>Endpoint (direct JSON-RPC 2.0)</span>
+                    <button class="btn btn-text" type="button" data-copy="http-snippet">Copy</button>
+                  </div>
+                  <pre class="code" id="http-snippet"></pre>
+                </div>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">Connect via Stdio MCP Forwarder</h2>
+              </div>
+              <div class="panel-body">
+                <div class="code-card">
+                  <div class="code-card-head">
+                    <span>mcpServers JSON snippet</span>
+                    <button class="btn btn-text" type="button" data-copy="stdio-snippet">Copy</button>
+                  </div>
+                  <pre class="code" id="stdio-snippet"></pre>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Registered MCP Tools</h2>
+              <span class="muted" style="font-size:12px;" id="mcp-tools-count"></span>
+            </div>
+            <div class="table-wrap" id="mcp-tools-table"></div>
+          </section>
+        </div>
+
+        <!-- LOCKS -->
+        <div class="view" id="view-locks">
+          <section class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Active Resource Locks</h2>
+            </div>
+            <div class="table-wrap" id="locks-table"></div>
+            <form class="form-grid" id="lock-form">
+              <input class="c2" type="text" name="agent" value="human" placeholder="Owner" required />
+              <input class="c3" type="text" name="resource" placeholder="Resource (e.g. emulator-5554)" required />
+              <input class="c4" type="text" name="reason" placeholder="Reason (optional)" />
+              <input class="c1" type="number" name="ttl_minutes" value="120" min="1" max="1440" title="TTL minutes" style="grid-column:span 1;" />
+              <button class="btn btn-primary c2" type="submit">Acquire lock</button>
+            </form>
+          </section>
+        </div>
+
+        <!-- TASKS -->
+        <div class="view" id="view-tasks">
+          <section class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Shared Task Queue</h2>
+            </div>
+            <div class="table-wrap" id="tasks-table"></div>
+            <form class="form-grid" id="task-form">
+              <input class="c2" type="text" name="creator" value="human" placeholder="From" required />
+              <input class="c2" type="text" name="assigned_to" placeholder="To (optional)" />
+              <input class="c6" type="text" name="title" placeholder="New task title" required />
+              <button class="btn btn-primary c2" type="submit">Add task</button>
+              <input class="c6" type="text" name="files" placeholder="Files (comma-separated, optional)" />
+              <input class="c6" type="text" name="details" placeholder="Details (optional)" />
+            </form>
+          </section>
+        </div>
+
+        <!-- MESSAGES -->
+        <div class="view" id="view-messages">
+          <section class="panel">
+            <div class="panel-header">
+              <div class="chip-row">
+                <h2 class="panel-title">Message Feed</h2>
+                <button class="btn btn-outlined" id="mark-all-read-btn" type="button" style="height:26px; padding:0 10px; font-size:12px;">Mark all read</button>
+              </div>
+              <div class="chip-row">
+                <label class="muted" style="font-size:12px; display:inline-flex; align-items:center; gap:5px;" title="Automatically mark messages to you or 'all' as read when you open Messages">
+                  <input type="checkbox" id="auto-mark-read" checked /> Auto-mark read as
+                </label>
+                <input id="reader-agent" type="text" value="human" aria-label="Reader agent ID" style="width:92px; height:26px; padding:2px 8px; font-size:12px;" />
+                <div class="chip-row" id="kind-chips">
+                  <button class="chip active" type="button" data-kind="all">All</button>
+                  <button class="chip" type="button" data-kind="note">note</button>
+                  <button class="chip" type="button" data-kind="question">question</button>
+                  <button class="chip" type="button" data-kind="handoff">handoff</button>
+                  <button class="chip" type="button" data-kind="alert">alert</button>
+                  <button class="chip" type="button" data-kind="ack">ack</button>
+                </div>
+              </div>
+            </div>
+            <div id="messages-feed"></div>
+            <form class="form-grid" id="msg-form">
+              <input class="c2" type="text" name="sender" value="human" placeholder="From" required />
+              <input class="c2" type="text" name="recipient" value="all" placeholder="To" required />
+              <select class="c2" name="kind">
+                <option value="note">note</option>
+                <option value="question">question</option>
+                <option value="handoff">handoff</option>
+                <option value="alert">alert</option>
+                <option value="ack">ack</option>
+              </select>
+              <input class="c4" type="text" name="subject" placeholder="Subject (optional)" />
+              <button class="btn btn-primary c2" type="submit">Send</button>
+              <textarea class="c12" name="body" rows="2" placeholder="Write a message to an agent or 'all'..." required></textarea>
+            </form>
+          </section>
+        </div>
+
+        <!-- AUDIT LOG -->
+        <div class="view" id="view-events">
+          <section class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Audit Log (events.jsonl)</h2>
+              <span class="muted" style="font-size:12px;">Most recent 60 events</span>
+            </div>
+            <div class="table-wrap" id="events-table"></div>
+          </section>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <div class="snackbar" id="snackbar"></div>
+
+  <script>
+    const el = (tag, attrs = {}, ...children) => {
+      const node = document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === "class") node.className = v;
+        else if (k === "text") node.textContent = v;
+        else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2), v);
+        else if (v !== false && v != null) node.setAttribute(k, String(v));
+      }
+      for (const c of children) {
+        if (c == null) continue;
+        node.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
+      }
+      return node;
+    };
+
+    const VIEW_META = {
+      overview: ["Overview", "Live coordination state across agents, MCP clients, locks, and tasks"],
+      agents: ["Agents", "Active, waiting, and stale agents reporting to the board"],
+      mcp: ["MCP & Clients", "Connected MCP clients, recent tool calls, server metadata, and setup snippets"],
+      locks: ["Resource Locks", "TTL-backed atomic locks protecting devices, checkouts, and shared paths"],
+      tasks: ["Tasks", "Shared task queue with atomic claims and status tracking"],
+      messages: ["Messages", "Direct and broadcast messages with per-agent read receipts"],
+      events: ["Audit Log", "Append-only event stream mirrored to events.jsonl"],
+    };
+
+    let currentView = "overview";
+    let msgKindFilter = "all";
+    let lastData = null;
+
+    const snackEl = document.getElementById("snackbar");
+    let snackTimer = null;
+    function toast(msg) {
+      snackEl.textContent = msg;
+      snackEl.classList.add("show");
+      clearTimeout(snackTimer);
+      snackTimer = setTimeout(() => snackEl.classList.remove("show"), 3000);
+    }
+
+    function setTheme(theme) {
+      document.documentElement.setAttribute("data-theme", theme);
+      localStorage.setItem("agent-board-theme", theme);
+    }
+    const savedTheme = localStorage.getItem("agent-board-theme");
+    if (savedTheme === "dark" || savedTheme === "light") setTheme(savedTheme);
+    document.getElementById("theme-toggle").addEventListener("click", () => {
+      const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      setTheme(next);
+    });
+
+    document.getElementById("nav-toggle").addEventListener("click", () => {
+      document.body.classList.toggle("nav-collapsed");
+    });
+
+    function switchView(view) {
+      if (!VIEW_META[view]) return;
+      currentView = view;
+      for (const b of document.querySelectorAll(".nav-item")) {
+        b.classList.toggle("active", b.dataset.view === view);
+      }
+      for (const v of document.querySelectorAll(".view")) {
+        v.classList.toggle("active", v.id === `view-${view}`);
+      }
+      document.getElementById("page-title").textContent = VIEW_META[view][0];
+      if (lastData) renderAll(lastData);
+    }
+    for (const b of document.querySelectorAll(".nav-item")) {
+      b.addEventListener("click", () => switchView(b.dataset.view));
+    }
+    for (const b of document.querySelectorAll("[data-goto]")) {
+      b.addEventListener("click", () => switchView(b.dataset.goto));
+    }
+    for (const c of document.querySelectorAll("#kind-chips .chip")) {
+      c.addEventListener("click", () => {
+        msgKindFilter = c.dataset.kind;
+        for (const x of document.querySelectorAll("#kind-chips .chip")) {
+          x.classList.toggle("active", x === c);
+        }
+        if (lastData) renderAll(lastData);
+      });
+    }
+    for (const b of document.querySelectorAll("[data-copy]")) {
+      b.addEventListener("click", async () => {
+        const text = document.getElementById(b.dataset.copy).textContent;
+        try {
+          await navigator.clipboard.writeText(text);
+          toast("Copied to clipboard");
+        } catch {
+          toast("Select and copy manually");
+        }
+      });
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        headers: { "Content-Type": "application/json" },
+        ...opts,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    const projectEl = document.getElementById("project-select");
+    const filterEl = document.getElementById("agent-filter");
+    const searchEl = document.getElementById("global-search");
+    const showClosedEl = document.getElementById("show-closed");
+    const autoRefreshEl = document.getElementById("auto-refresh");
+    const autoMarkReadEl = document.getElementById("auto-mark-read");
+    const readerAgentEl = document.getElementById("reader-agent");
+    const ackInFlight = new Set();
+
+    const savedReader = localStorage.getItem("agent-board-reader");
+    if (savedReader) readerAgentEl.value = savedReader;
+    const savedAutoMark = localStorage.getItem("agent-board-auto-mark");
+    if (savedAutoMark === "0") autoMarkReadEl.checked = false;
+    readerAgentEl.addEventListener("change", () => {
+      const val = readerAgentEl.value.trim() || "human";
+      readerAgentEl.value = val;
+      localStorage.setItem("agent-board-reader", val);
+      if (lastData) renderAll(lastData);
+    });
+    autoMarkReadEl.addEventListener("change", () => {
+      localStorage.setItem("agent-board-auto-mark", autoMarkReadEl.checked ? "1" : "0");
+    });
+
+    function getReader() {
+      return readerAgentEl.value.trim() || "human";
+    }
+
+    function isUnreadFor(m, reader) {
+      return m.sender !== reader
+        && (m.recipient === reader || m.recipient === "all")
+        && !(m.read_by || []).includes(reader);
+    }
+
+    async function ackMessagesForReader(ids, quiet = false) {
+      const reader = getReader();
+      const todo = ids.filter(id => !ackInFlight.has(`${reader}:${id}`));
+      if (!todo.length) return;
+      for (const id of todo) ackInFlight.add(`${reader}:${id}`);
+      try {
+        const res = await api("/api/messages/ack", {
+          method: "POST",
+          body: JSON.stringify({
+            project: currentProject || defaultProject,
+            agent: reader,
+            message_ids: todo,
+          }),
+        });
+        if (!quiet && res.acked > 0) toast(`Marked ${res.acked} message(s) read as ${reader}`);
+        if (res.acked > 0 && lastData) {
+          for (const m of lastData.messages) {
+            if (todo.includes(m.id) && !(m.read_by || []).includes(reader)) {
+              m.read_by = [...(m.read_by || []), reader];
+            }
+          }
+          renderAll(lastData);
+        }
+      } catch (e) {
+        if (!quiet) toast(e.message);
+      } finally {
+        for (const id of todo) ackInFlight.delete(`${reader}:${id}`);
+      }
+    }
+
+    let currentProject = localStorage.getItem("agent-board-project") || "";
+    let defaultProject = "default";
+
+    function effectiveWriteProject() {
+      return currentProject && currentProject !== "all" ? currentProject : defaultProject;
+    }
+
+    function updateProjectOptions(projResp) {
+      defaultProject = projResp.default_project || defaultProject;
+      if (!currentProject) currentProject = defaultProject;
+      const names = new Set(["all", ...projResp.projects.map(p => p.name)]);
+      if (currentProject !== "all") names.add(currentProject);
+      const sorted = [...names].filter(n => n !== "all").sort();
+      const key = ["all", ...sorted].join("|");
+      if (projectEl.dataset.key !== key) {
+        projectEl.innerHTML = "";
+        projectEl.appendChild(el("option", { value: "all", text: "All projects" }));
+        for (const name of sorted) {
+          projectEl.appendChild(el("option", { value: name, text: name }));
+        }
+        projectEl.appendChild(el("option", { value: "__new__", text: "+ New project..." }));
+        projectEl.dataset.key = key;
+      }
+      projectEl.value = names.has(currentProject) ? currentProject : defaultProject;
+    }
+
+    function matchesSearch(...fields) {
+      const q = searchEl.value.trim().toLowerCase();
+      if (!q) return true;
+      return fields.some(f => String(f || "").toLowerCase().includes(q));
+    }
+
+    function updateFilterOptions(agents) {
+      const cur = filterEl.value;
+      const names = new Set(["all", ...agents.map(a => a.name)]);
+      const existing = new Set([...filterEl.options].map(o => o.value));
+      if (names.size === existing.size && [...names].every(n => existing.has(n))) return;
+      filterEl.innerHTML = "";
+      filterEl.appendChild(el("option", { value: "all", text: "All agents" }));
+      for (const n of [...names].filter(x => x !== "all").sort()) {
+        filterEl.appendChild(el("option", { value: n, text: n }));
+      }
+      if (names.has(cur)) filterEl.value = cur;
+    }
+
+    function buildTable(headers, rows, emptyText) {
+      if (!rows.length) return el("div", { class: "empty", text: emptyText });
+      const thead = el("thead", {}, el("tr", {}, ...headers.map(h => el("th", { text: h }))));
+      const tbody = el("tbody", {}, ...rows);
+      return el("table", {}, thead, tbody);
+    }
+
+    function mountTable(id, headers, rows, emptyText) {
+      const root = document.getElementById(id);
+      root.innerHTML = "";
+      root.appendChild(buildTable(headers, rows, emptyText));
+    }
+
+    function renderAgents(agents, targetId, compact = false) {
+      const f = filterEl.value;
+      const showProj = currentProject === "all";
+      const list = agents.filter(a =>
+        (f === "all" || a.name === f) && matchesSearch(a.project, a.name, a.status, a.branch, a.worktree, a.summary)
+      );
+      if (compact) {
+        const rows = list.map(a => {
+          const dotCls = a.stale ? "warn" : (a.status === "active" ? "ok" : "");
+          return el("tr", {},
+            el("td", {}, el("span", { class: "pill" }, el("span", { class: `dot ${dotCls}` }), a.name),
+              showProj ? el("span", { class: "pill primary", style: "margin-left:6px;", text: a.project }) : null),
+            el("td", { class: "muted", text: a.stale ? `${a.status} (stale)` : a.status }),
+            el("td", { class: "mono truncate", text: a.branch || "—" }),
+            el("td", { class: "mono muted", text: `${a.age_minutes}m ago` }),
+          );
+        });
+        mountTable(targetId, ["Agent", "Status", "Branch", "Last seen"], rows, "No agents registered yet.");
+        return;
+      }
+      const rows = list.map(a => {
+        const pillCls = a.stale ? "warn" : (a.status === "active" ? "ok" : "");
+        return el("tr", {},
+          el("td", {}, el("strong", { text: a.name })),
+          el("td", {}, el("span", { class: "pill primary", text: a.project })),
+          el("td", {}, el("span", { class: `pill ${pillCls}`, text: a.stale ? `${a.status} (stale)` : a.status })),
+          el("td", { class: "mono", text: a.branch || "—" }),
+          el("td", { class: "mono muted truncate", title: a.worktree || "", text: a.worktree || "—" }),
+          el("td", { text: a.summary || "—" }),
+          el("td", {}, a.unread_messages > 0
+            ? el("span", { class: "pill err", text: `${a.unread_messages} unread` })
+            : el("span", { class: "muted", text: "0" })),
+          el("td", { class: "mono muted", text: `${a.age_minutes}m ago` }),
+        );
+      });
+      mountTable(
+        targetId,
+        ["Agent", "Project", "Status", "Branch", "Worktree", "Summary", "Unread", "Last seen"],
+        rows,
+        "No agents match the current filter."
+      );
+    }
+
+    function renderMcp(mcp) {
+      const origin = window.location.origin;
+      const srv = mcp.server;
+      document.getElementById("http-snippet").textContent = JSON.stringify({
+        url: `${origin}/mcp`,
+        transport: "http (JSON-RPC 2.0 POST)",
+        server: `${srv.name} v${srv.version}`,
+        protocols: srv.supported_protocols,
+      }, null, 2);
+      document.getElementById("stdio-snippet").textContent = JSON.stringify({
+        mcpServers: {
+          "agent-board": {
+            command: "python3",
+            args: [srv.stdio_script],
+            env: { AGENT_BOARD_URL: origin },
+          },
+        },
+      }, null, 2);
+
+      const kv = document.getElementById("mcp-server-kv");
+      kv.innerHTML = "";
+      for (const [k, v] of [
+        ["Server Name", `${srv.name} (${srv.version})`],
+        ["HTTP Endpoint", `${origin}/mcp`],
+        ["Supported Protocols", srv.supported_protocols.join(", ")],
+        ["Tools Exposed", `${srv.tools.length} tools`],
+        ["Data Directory", srv.board_dir],
+        ["Buffered Calls", `${mcp.buffered_calls} / 200`],
+      ]) {
+        kv.appendChild(el("div", {}, el("div", { class: "kv-label", text: k }), el("div", { class: "kv-value", text: v })));
+      }
+
+      const clients = mcp.clients.filter(c =>
+        matchesSearch(c.name, c.transport, c.agent_hint, c.last_tool, c.protocol_version)
+      );
+      const clientRows = clients.map(c => el("tr", {},
+        el("td", {}, el("strong", { text: c.name }), c.version ? el("span", { class: "muted mono", text: ` v${c.version}` }) : null),
+        el("td", {}, el("span", { class: `pill ${c.transport === "stdio" ? "primary" : "ok"}`, text: c.transport })),
+        el("td", { class: "mono muted", text: c.protocol_version || "—" }),
+        el("td", { class: "mono", text: c.agent_hint || "—" }),
+        el("td", { class: "mono", text: c.last_tool || c.last_method || "—" }),
+        el("td", { class: "mono", text: `${c.call_count}` }),
+        el("td", {}, c.error_count > 0 ? el("span", { class: "pill err", text: `${c.error_count}` }) : el("span", { class: "muted mono", text: "0" })),
+        el("td", { class: "mono muted", text: `${c.age_minutes}m ago` }),
+      ));
+      mountTable(
+        "mcp-clients-table",
+        ["Client", "Transport", "Protocol", "Agent hint", "Last op", "Calls", "Errors", "Last seen"],
+        clientRows,
+        "No MCP clients have connected yet. Use the HTTP or stdio snippet below to connect one."
+      );
+
+      // Compact overview table
+      const ovRows = clients.slice(0, 5).map(c => el("tr", {},
+        el("td", {}, el("strong", { text: c.name })),
+        el("td", {}, el("span", { class: `pill ${c.transport === "stdio" ? "primary" : "ok"}`, text: c.transport })),
+        el("td", { class: "mono", text: c.last_tool || c.last_method || "—" }),
+        el("td", { class: "mono muted", text: `${c.call_count} calls` }),
+      ));
+      mountTable("ov-mcp", ["Client", "Transport", "Last op", "Activity"], ovRows, "No MCP clients connected yet.");
+
+      const calls = mcp.recent_calls.filter(c =>
+        matchesSearch(c.client_key, c.method, c.tool_name, c.agent_hint, c.status)
+      );
+      const callRows = calls.map(c => el("tr", {},
+        el("td", { class: "mono muted", text: c.created_iso }),
+        el("td", { class: "mono", text: c.client_key }),
+        el("td", { class: "mono", text: c.tool_name || c.method }),
+        el("td", { class: "mono", text: c.agent_hint || "—" }),
+        el("td", { class: "mono muted", text: `${c.duration_ms} ms` }),
+        el("td", {}, el("span", { class: `pill ${c.status === "ok" ? "ok" : "err"}`, text: c.status })),
+      ));
+      mountTable("mcp-calls-table", ["Timestamp", "Client", "Method / Tool", "Agent", "Latency", "Status"], callRows, "No MCP calls recorded yet.");
+
+      document.getElementById("mcp-tools-count").textContent = `${srv.tools.length} tools`;
+      const toolRows = srv.tools
+        .filter(t => matchesSearch(t.name, t.description))
+        .map(t => {
+          const req = (t.inputSchema && t.inputSchema.required) ? t.inputSchema.required.join(", ") : "—";
+          return el("tr", {},
+            el("td", { class: "mono", text: t.name }),
+            el("td", { class: "mono muted", text: req }),
+            el("td", { text: t.description }),
+          );
+        });
+      mountTable("mcp-tools-table", ["Tool", "Required args", "Description"], toolRows, "No matching tools.");
+    }
+
+    function renderLocks(locks, targetId, withActions = true) {
+      const f = filterEl.value;
+      const list = locks.filter(l =>
+        (f === "all" || l.owner === f) && matchesSearch(l.resource, l.owner, l.reason)
+      );
+      const rows = list.map(l => {
+        const pct = Math.max(4, Math.min(100, (l.remaining_minutes / 120) * 100));
+        const cells = [
+          el("td", { class: "mono", text: l.resource }),
+          el("td", {}, el("span", { class: "pill primary", text: l.owner }),
+            currentProject === "all" ? el("span", { class: "pill", style: "margin-left:6px;", text: l.project }) : null),
+          el("td", { text: l.reason || "—" }),
+          el("td", {},
+            el("div", { class: "mono muted", text: `${l.remaining_minutes}m left` }),
+            el("div", { class: "ttl-bar" }, el("div", { class: "ttl-fill", style: `width:${pct}%` })),
+          ),
+        ];
+        if (withActions) {
+          cells.push(el("td", { class: "mono muted", text: l.expires_iso }));
+          cells.push(el("td", {}, el("button", {
+            class: "btn btn-text danger",
+            type: "button",
+            text: "Release",
+            onclick: async () => {
+              try {
+                await api("/api/locks/release", {
+                  method: "POST",
+                  body: JSON.stringify({ agent: "human", project: l.project, resource: l.resource, force: true }),
+                });
+                toast(`Released ${l.resource} (${l.project})`);
+                refresh();
+              } catch (e) { toast(e.message); }
+            },
+          })));
+        }
+        return el("tr", {}, ...cells);
+      });
+      const headers = withActions
+        ? ["Resource", "Owner", "Reason", "Remaining", "Expires", "Action"]
+        : ["Resource", "Owner", "Reason", "Remaining"];
+      mountTable(targetId, headers, rows, "No active resource locks.");
+    }
+
+    function renderTasks(tasks) {
+      const f = filterEl.value;
+      const list = tasks.filter(t =>
+        (f === "all" || t.claimed_by === f || t.assigned_to === f || t.created_by === f)
+        && matchesSearch(t.id, t.title, t.details, t.status, t.claimed_by, t.assigned_to, t.files.join(" "))
+      );
+      const rows = list.map(t => {
+        const cls = t.status === "done" ? "ok" : (t.status === "blocked" ? "err" : (t.status === "claimed" ? "warn" : ""));
+        const owner = t.claimed_by || t.assigned_to || "unassigned";
+        const actions = [];
+        if (t.status === "open") {
+          actions.push(el("button", {
+            class: "btn btn-text", type: "button", text: "Claim",
+            onclick: async () => {
+              try {
+                await api(`/api/tasks/${t.id}/claim`, { method: "POST", body: JSON.stringify({ agent: "human" }) });
+                toast(`Claimed task #${t.id}`); refresh();
+              } catch (e) { toast(e.message); }
+            },
+          }));
+        }
+        if (t.status !== "done" && t.status !== "cancelled") {
+          actions.push(el("button", {
+            class: "btn btn-text", type: "button", text: "Done",
+            onclick: async () => {
+              try {
+                await api(`/api/tasks/${t.id}/update`, { method: "POST", body: JSON.stringify({ agent: "human", status: "done" }) });
+                toast(`Marked task #${t.id} done`); refresh();
+              } catch (e) { toast(e.message); }
+            },
+          }));
+        } else {
+          actions.push(el("button", {
+            class: "btn btn-text", type: "button", text: "Reopen",
+            onclick: async () => {
+              try {
+                await api(`/api/tasks/${t.id}/update`, { method: "POST", body: JSON.stringify({ agent: "human", status: "open" }) });
+                toast(`Reopened task #${t.id}`); refresh();
+              } catch (e) { toast(e.message); }
+            },
+          }));
+        }
+        return el("tr", {},
+          el("td", { class: "mono muted", text: `#${t.id}` }),
+          el("td", {},
+            currentProject === "all" ? el("span", { class: "pill primary", style: "margin-right:6px;", text: t.project }) : null,
+            el("strong", { text: t.title }),
+            t.details ? el("div", { class: "muted", text: t.details }) : null,
+            t.files.length ? el("div", { class: "mono muted", text: t.files.join(", ") }) : null),
+          el("td", {}, el("span", { class: `pill ${cls}`, text: t.status })),
+          el("td", { class: "mono", text: owner }),
+          el("td", { class: "muted", text: t.result || "—" }),
+          el("td", { class: "mono muted", text: t.updated_iso }),
+          el("td", {}, el("div", { class: "chip-row" }, ...actions)),
+        );
+      });
+      mountTable("tasks-table", ["ID", "Task", "Status", "Owner", "Result", "Updated", "Actions"], rows, "No tasks match the current filter.");
+    }
+
+    function renderMessages(messages, targetId, compact = false) {
+      const root = document.getElementById(targetId);
+      root.innerHTML = "";
+      const reader = getReader();
+      const list = messages.filter(m =>
+        (compact || msgKindFilter === "all" || m.kind === msgKindFilter)
+        && matchesSearch(m.sender, m.recipient, m.kind, m.subject, m.body)
+      );
+      const shown = compact ? list.slice(0, 5) : list;
+      if (!shown.length) {
+        root.appendChild(el("div", { class: "empty", text: "No messages yet." }));
+        return;
+      }
+      const autoAckIds = [];
+      for (const m of shown) {
+        const cls = m.kind === "alert" ? "err" : (m.kind === "handoff" ? "warn" : (m.kind === "ack" ? "ok" : "primary"));
+        const unreadForReader = isUnreadFor(m, reader);
+        if (!compact && currentView === "messages" && autoMarkReadEl.checked && unreadForReader) {
+          autoAckIds.push(m.id);
+        }
+        const readText = m.read_by.length ? `read by ${m.read_by.join(", ")}` : "unread";
+        root.appendChild(
+          el("div", { class: "msg-item" },
+            el("div", { class: "msg-head" },
+              el("div", { class: "chip-row" },
+                currentProject === "all" ? el("span", { class: "pill", text: m.project }) : null,
+                el("strong", { text: `${m.sender} → ${m.recipient}` }),
+                el("span", { class: `pill ${cls}`, text: m.kind }),
+                m.subject ? el("span", { text: m.subject }) : null,
+                unreadForReader ? el("span", { class: "pill warn", text: "new" }) : null,
+              ),
+              el("div", { class: "chip-row" },
+                el("span", { class: "mono muted", text: `#${m.id} · ${m.created_iso} · ${readText}` }),
+                unreadForReader ? el("button", {
+                  class: "btn btn-text",
+                  type: "button",
+                  text: "Mark read",
+                  onclick: () => ackMessagesForReader([m.id], false),
+                }) : null,
+              ),
+            ),
+            el("div", { class: "msg-body", text: m.body }),
+          )
+        );
+      }
+      if (autoAckIds.length) {
+        ackMessagesForReader(autoAckIds, true);
+      }
+    }
+
+    function renderEvents(events) {
+      const list = [...events].reverse().filter(ev =>
+        matchesSearch(ev.type, ev.actor, JSON.stringify(ev.data))
+      );
+      const rows = list.map(ev => el("tr", {},
+        el("td", { class: "mono muted", text: ev.ts }),
+        el("td", {}, el("span", { class: "pill primary", text: ev.project || defaultProject })),
+        el("td", {}, el("span", { class: "pill", text: ev.type })),
+        el("td", { class: "mono", text: ev.actor }),
+        el("td", { class: "mono", text: JSON.stringify(ev.data) }),
+      ));
+      mountTable("events-table", ["Timestamp", "Project", "Event", "Actor", "Payload"], rows, "No events recorded yet.");
+    }
+
+    function renderAll(data) {
+      const { projectsResp, status, messages, events, mcp } = data;
+      updateProjectOptions(projectsResp);
+      updateFilterOptions(status.agents);
+      const activeAgents = status.agents.filter(a => !a.stale).length;
+      const openTasks = status.tasks.filter(t => t.status !== "done" && t.status !== "cancelled").length;
+
+      const scopeLabel = currentProject === "all" ? "all projects" : `project: ${currentProject}`;
+      document.getElementById("page-subtitle").textContent = `${VIEW_META[currentView][1]} · ${scopeLabel} · updated ${status.generated_at}`;
+      document.getElementById("conn-dot").className = "dot ok";
+
+      document.getElementById("nav-agents").textContent = status.agents.length;
+      document.getElementById("nav-mcp").textContent = mcp.clients.length;
+      document.getElementById("nav-locks").textContent = status.locks.length;
+      document.getElementById("nav-tasks").textContent = openTasks;
+      document.getElementById("nav-messages").textContent = messages.length;
+
+      document.getElementById("kpi-agents").textContent = activeAgents;
+      document.getElementById("kpi-agents-sub").textContent = `${status.agents.length} registered`;
+      document.getElementById("kpi-mcp").textContent = mcp.clients.length;
+      document.getElementById("kpi-mcp-sub").textContent = `${mcp.buffered_calls} recent calls`;
+      document.getElementById("kpi-locks").textContent = status.locks.length;
+      document.getElementById("kpi-tasks").textContent = openTasks;
+      document.getElementById("kpi-tasks-sub").textContent = `${status.tasks.length} shown`;
+
+      renderAgents(status.agents, "ov-agents", true);
+      renderAgents(status.agents, "agents-table", false);
+      renderMcp(mcp);
+      renderLocks(status.locks, "ov-locks", false);
+      renderLocks(status.locks, "locks-table", true);
+      renderTasks(status.tasks);
+      renderMessages(messages, "ov-messages", true);
+      renderMessages(messages, "messages-feed", false);
+      renderEvents(events);
+    }
+
+    async function refresh() {
+      try {
+        const f = filterEl.value;
+        const closed = showClosedEl.checked ? "1" : "0";
+        const projectsResp = await api("/api/projects");
+        updateProjectOptions(projectsResp);
+        const p = encodeURIComponent(currentProject || projectsResp.default_project);
+        const [status, messages, events, mcp] = await Promise.all([
+          api(`/api/status?project=${p}&all_tasks=${closed}`),
+          api(`/api/messages?project=${p}&agent=${encodeURIComponent(f)}&limit=100`),
+          api(`/api/events?project=${p}&limit=60`),
+          api(`/api/mcp?project=${p}&limit=50`),
+        ]);
+        lastData = { projectsResp, status, messages, events, mcp };
+        renderAll(lastData);
+      } catch (e) {
+        document.getElementById("conn-dot").className = "dot err";
+        document.getElementById("page-subtitle").textContent = `Connection error: ${e.message}`;
+      }
+    }
+
+    projectEl.addEventListener("change", () => {
+      if (projectEl.value === "__new__") {
+        const name = (prompt("New project name (letters, digits, . _ : / @ + -):") || "").trim();
+        if (name) {
+          currentProject = name;
+          localStorage.setItem("agent-board-project", currentProject);
+          toast(`Switched to project '${name}'`);
+        }
+        refresh();
+        return;
+      }
+      currentProject = projectEl.value;
+      localStorage.setItem("agent-board-project", currentProject);
+      refresh();
+    });
+    document.getElementById("mark-all-read-btn").addEventListener("click", () => {
+      if (!lastData) return;
+      const reader = getReader();
+      const ids = lastData.messages.filter(m => isUnreadFor(m, reader)).map(m => m.id);
+      if (!ids.length) { toast("No unread messages"); return; }
+      ackMessagesForReader(ids, false);
+    });
+    document.getElementById("refresh-btn").addEventListener("click", refresh);
+    filterEl.addEventListener("change", refresh);
+    showClosedEl.addEventListener("change", refresh);
+    searchEl.addEventListener("input", () => { if (lastData) renderAll(lastData); });
+
+    document.getElementById("lock-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/api/locks", {
+          method: "POST",
+          body: JSON.stringify({
+            project: effectiveWriteProject(),
+            agent: fd.get("agent"),
+            resource: fd.get("resource"),
+            reason: fd.get("reason") || "",
+            ttl_minutes: Number(fd.get("ttl_minutes") || 120),
+          }),
+        });
+        e.target.resource.value = "";
+        e.target.reason.value = "";
+        toast("Lock acquired");
+        refresh();
+      } catch (err) { toast(err.message); }
+    });
+
+    document.getElementById("task-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const files = String(fd.get("files") || "").split(",").map(s => s.trim()).filter(Boolean);
+      try {
+        await api("/api/tasks", {
+          method: "POST",
+          body: JSON.stringify({
+            project: effectiveWriteProject(),
+            creator: fd.get("creator"),
+            assigned_to: fd.get("assigned_to") || null,
+            title: fd.get("title"),
+            details: fd.get("details") || "",
+            files,
+          }),
+        });
+        e.target.title.value = "";
+        e.target.files.value = "";
+        e.target.details.value = "";
+        toast("Task added");
+        refresh();
+      } catch (err) { toast(err.message); }
+    });
+
+    document.getElementById("msg-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/api/messages", {
+          method: "POST",
+          body: JSON.stringify({
+            project: effectiveWriteProject(),
+            sender: fd.get("sender"),
+            recipient: fd.get("recipient"),
+            kind: fd.get("kind"),
+            subject: fd.get("subject"),
+            body: fd.get("body"),
+          }),
+        });
+        e.target.body.value = "";
+        e.target.subject.value = "";
+        toast("Message sent");
+        refresh();
+      } catch (err) { toast(err.message); }
+    });
+
+    refresh();
+    setInterval(() => {
+      if (autoRefreshEl.checked) refresh();
+    }, 3000);
+  </script>
+</body>
+</html>
+"""
+
+
+def make_handler(store: BoardStore):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            sys.stderr.write(f"[board] {self.address_string()} {fmt % args}\n")
+
+        def _send_json(self, code: int, payload: Any) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> Any:
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
+                raise ValidationError("Missing Content-Length header.")
+            length = int(raw_len)
+            if length < 0 or length > MAX_BODY_BYTES:
+                raise ValidationError(f"Request body exceeds {MAX_BODY_BYTES} bytes.")
+            body = self.rfile.read(length)
+            return json.loads(body.decode("utf-8"))
+
+        def _handle_board_error(self, exc: Exception) -> None:
+            if isinstance(exc, ConflictError):
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+            elif isinstance(exc, NotFoundError):
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+            elif isinstance(exc, (ValidationError, KeyError, ValueError, TypeError, json.JSONDecodeError)):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            else:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            try:
+                if parsed.path in ("/", "/index.html"):
+                    raw = DASHBOARD_HTML.encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+
+                if parsed.path == "/api/health":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "board_dir": str(store.board_dir), "default_project": store.default_project},
+                    )
+                    return
+
+                if parsed.path == "/api/projects":
+                    self._send_json(HTTPStatus.OK, store.list_projects())
+                    return
+
+                project = qs.get("project", [None])[0]
+
+                if parsed.path == "/api/status":
+                    stale = int(qs.get("stale_minutes", [str(DEFAULT_STALE_MINUTES)])[0])
+                    all_tasks = qs.get("all_tasks", ["0"])[0] in ("1", "true", "yes")
+                    self._send_json(HTTPStatus.OK, store.get_status(stale, all_tasks, project=project))
+                    return
+
+                if parsed.path == "/api/mcp":
+                    limit = int(qs.get("limit", ["50"])[0])
+                    info = store.get_mcp_info(limit=limit, project=project)
+                    info["server"] = {
+                        "name": SERVER_INFO["name"],
+                        "version": SERVER_INFO["version"],
+                        "supported_protocols": list(SUPPORTED_PROTOCOLS),
+                        "board_dir": str(store.board_dir),
+                        "default_project": store.default_project,
+                        "stdio_script": os.environ.get(
+                            "AGENT_BOARD_STDIO_SCRIPT",
+                            str(Path(__file__).resolve().parent / "mcp_server.py"),
+                        ),
+                        "tools": TOOLS,
+                    }
+                    self._send_json(HTTPStatus.OK, info)
+                    return
+
+                if parsed.path == "/api/messages":
+                    agent = qs.get("agent", [None])[0]
+                    limit = int(qs.get("limit", ["100"])[0])
+                    self._send_json(HTTPStatus.OK, store.list_messages(agent=agent, limit=limit, project=project))
+                    return
+
+                if parsed.path == "/api/tasks":
+                    status = qs.get("status", [None])[0]
+                    assigned_to = qs.get("assigned_to", [None])[0]
+                    include_closed = qs.get("all", ["0"])[0] in ("1", "true", "yes")
+                    self._send_json(
+                        HTTPStatus.OK,
+                        store.list_tasks(status, assigned_to, include_closed, project=project),
+                    )
+                    return
+
+                if parsed.path == "/api/events":
+                    limit = int(qs.get("limit", ["60"])[0])
+                    self._send_json(HTTPStatus.OK, store.read_events(limit, project=project))
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown endpoint: {parsed.path}"})
+            except Exception as exc:
+                self._handle_board_error(exc)
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            try:
+                data = self._read_json()
+                if parsed.path == "/mcp":
+                    if not isinstance(data, dict):
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Expected JSON object"}},
+                        )
+                        return
+                    transport = self.headers.get("X-MCP-Transport", "http").strip().lower()
+                    client_hint = self.headers.get("X-MCP-Client", "").strip()
+                    if not client_hint:
+                        ua = self.headers.get("User-Agent", "").strip()
+                        client_hint = ua.split("/", 1)[0][:40] if ua else ""
+                    project_hint = (
+                        self.headers.get("X-MCP-Project", "").strip()
+                        or (qs.get("project", [""])[0] or "").strip()
+                        or None
+                    )
+                    resp = handle_jsonrpc(
+                        store,
+                        data,
+                        transport=transport,
+                        client_name_hint=client_hint,
+                        project_hint=project_hint,
+                    )
+                    if resp is None:
+                        self.send_response(HTTPStatus.ACCEPTED)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self._send_json(HTTPStatus.OK, resp)
+                    return
+
+                if not isinstance(data, dict):
+                    raise ValidationError("Expected JSON object.")
+
+                proj = data.get("project")
+
+                if parsed.path == "/api/heartbeat":
+                    res = store.heartbeat(
+                        agent=str(data["agent"]),
+                        status=str(data.get("status", "active")),
+                        branch=data.get("branch"),
+                        worktree=data.get("worktree"),
+                        summary=data.get("summary"),
+                        project=proj,
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if parsed.path == "/api/locks":
+                    res = store.lock_resource(
+                        agent=str(data["agent"]),
+                        resource=str(data["resource"]),
+                        reason=str(data.get("reason", "")),
+                        ttl_minutes=int(data.get("ttl_minutes", DEFAULT_LOCK_TTL_MINUTES)),
+                        force=bool(data.get("force", False)),
+                        project=proj,
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if parsed.path == "/api/locks/release":
+                    res = store.release_resource(
+                        agent=str(data["agent"]),
+                        resource=str(data["resource"]),
+                        force=bool(data.get("force", False)),
+                        project=proj,
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if parsed.path == "/api/tasks":
+                    res = store.create_task(
+                        creator=str(data["creator"]),
+                        title=str(data["title"]),
+                        details=str(data.get("details", "")),
+                        files=list(data.get("files") or []),
+                        assigned_to=data.get("assigned_to"),
+                        project=proj,
+                    )
+                    self._send_json(HTTPStatus.CREATED, res)
+                    return
+
+                m = _TASK_ACTION_RE.match(parsed.path)
+                if m:
+                    task_id = int(m.group(1))
+                    action = m.group(2)
+                    if action == "claim":
+                        res = store.claim_task(agent=str(data["agent"]), task_id=task_id, project=proj)
+                    else:
+                        res = store.update_task(
+                            agent=str(data["agent"]),
+                            task_id=task_id,
+                            status=str(data["status"]),
+                            result=data.get("result"),
+                            project=proj,
+                        )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if parsed.path == "/api/messages":
+                    res = store.send_message(
+                        sender=str(data["sender"]),
+                        recipient=str(data["recipient"]),
+                        body=str(data["body"]),
+                        subject=str(data.get("subject", "")),
+                        kind=str(data.get("kind", "note")),
+                        reply_to=int(data["reply_to"]) if data.get("reply_to") is not None else None,
+                        project=proj,
+                    )
+                    self._send_json(HTTPStatus.CREATED, res)
+                    return
+
+                if parsed.path == "/api/messages/ack":
+                    acked = store.ack_messages(
+                        agent=str(data["agent"]),
+                        message_ids=[int(x) for x in data["message_ids"]],
+                        project=proj,
+                    )
+                    self._send_json(HTTPStatus.OK, {"acked": acked})
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown endpoint: {parsed.path}"})
+            except Exception as exc:
+                self._handle_board_error(exc)
+
+    return Handler
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Agent Board HTTP UI + REST + MCP server")
+    parser.add_argument("--host", default=os.environ.get("AGENT_BOARD_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("AGENT_BOARD_PORT", "8787")))
+    parser.add_argument("--board-dir", default=None)
+    args = parser.parse_args()
+
+    store = BoardStore(args.board_dir)
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(store))
+    print(f"Agent Board Console & MCP listening on http://{args.host}:{args.port} (db: {store.db_path})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

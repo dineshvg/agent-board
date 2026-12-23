@@ -1,0 +1,1160 @@
+"""Local, zero-dependency SQLite-backed coordination store for coding agents.
+
+Supports project scoping across agents, TTL resource locks, tasks, messages,
+audit events, and MCP client telemetry. Uses WAL mode and BEGIN IMMEDIATE
+transactions for atomic locks and task claims.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import re
+import sqlite3
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+VALID_AGENT_STATUSES = ("active", "waiting", "idle")
+VALID_TASK_STATUSES = ("open", "claimed", "blocked", "done", "cancelled")
+VALID_MESSAGE_KINDS = ("note", "question", "handoff", "ack", "alert")
+
+DEFAULT_LOCK_TTL_MINUTES = 120
+DEFAULT_STALE_MINUTES = 15
+MAX_WAIT_SECONDS = 300
+
+_NAME_RE = re.compile(r"^[a-zA-Z0-9._:/@+-]{1,120}$")
+
+
+class BoardError(Exception):
+    """Base exception for agent board operations."""
+
+
+class ConflictError(BoardError):
+    """Raised when a lock or task claim conflicts with another agent."""
+
+
+class NotFoundError(BoardError):
+    """Raised when a referenced task or lock does not exist."""
+
+
+class ValidationError(BoardError):
+    """Raised when an input value is invalid."""
+
+
+def default_board_dir() -> Path:
+    env = os.environ.get("AGENT_BOARD_DIR", "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    return Path(__file__).resolve().parent
+
+
+def default_project_name() -> str:
+    env = os.environ.get("AGENT_BOARD_PROJECT", "").strip()
+    return env or "default"
+
+
+def _utc_now_iso(ts: float | None = None) -> str:
+    dt = datetime.fromtimestamp(time.time() if ts is None else ts, tz=timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _validate_identifier(value: str, label: str) -> str:
+    cleaned = value.strip()
+    if not _NAME_RE.match(cleaned):
+        raise ValidationError(
+            f"Invalid {label} '{value}'. Use 1-120 chars from [a-zA-Z0-9._:/@+-]."
+        )
+    return cleaned
+
+
+class BoardStore:
+    def __init__(
+        self,
+        board_dir: Path | str | None = None,
+        default_project: str | None = None,
+    ) -> None:
+        self.board_dir = Path(board_dir).expanduser().resolve() if board_dir else default_board_dir()
+        self.board_dir.mkdir(parents=True, exist_ok=True)
+        self.default_project = _validate_identifier(default_project or default_project_name(), "project")
+        self.db_path = self.board_dir / "board.db"
+        self.events_path = self.board_dir / "events.jsonl"
+        self._init_db()
+
+    def _resolve_project(self, project: str | None, *, allow_all: bool = False) -> str:
+        if project is None or not str(project).strip():
+            return self.default_project
+        cleaned = str(project).strip()
+        if allow_all and cleaned == "all":
+            return "all"
+        return _validate_identifier(cleaned, "project")
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    @contextlib.contextmanager
+    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    @contextlib.contextmanager
+    def _read_conn(self) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+        return {r["name"] for r in rows}
+
+    def _init_db(self) -> None:
+        # executescript() issues an implicit COMMIT, so run it outside _write_tx().
+        with self._read_conn() as conn:
+            conn.executescript(
+                f"""
+                CREATE TABLE IF NOT EXISTS agents (
+                    project TEXT NOT NULL DEFAULT '{self.default_project}',
+                    name TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    branch TEXT,
+                    worktree TEXT,
+                    summary TEXT,
+                    updated_at REAL NOT NULL,
+                    updated_iso TEXT NOT NULL,
+                    PRIMARY KEY (project, name)
+                );
+
+                CREATE TABLE IF NOT EXISTS locks (
+                    project TEXT NOT NULL DEFAULT '{self.default_project}',
+                    resource TEXT NOT NULL,
+                    owner TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    created_iso TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    expires_iso TEXT NOT NULL,
+                    PRIMARY KEY (project, resource)
+                );
+
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project TEXT NOT NULL DEFAULT '{self.default_project}',
+                    title TEXT NOT NULL,
+                    details TEXT NOT NULL DEFAULT '',
+                    files_json TEXT NOT NULL DEFAULT '[]',
+                    created_by TEXT NOT NULL,
+                    assigned_to TEXT,
+                    claimed_by TEXT,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    result TEXT,
+                    created_at REAL NOT NULL,
+                    created_iso TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    updated_iso TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project TEXT NOT NULL DEFAULT '{self.default_project}',
+                    sender TEXT NOT NULL,
+                    recipient TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'note',
+                    subject TEXT NOT NULL DEFAULT '',
+                    body TEXT NOT NULL,
+                    reply_to INTEGER,
+                    created_at REAL NOT NULL,
+                    created_iso TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS message_reads (
+                    message_id INTEGER NOT NULL,
+                    agent TEXT NOT NULL,
+                    read_at REAL NOT NULL,
+                    PRIMARY KEY (message_id, agent),
+                    FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS mcp_clients (
+                    project TEXT NOT NULL DEFAULT '{self.default_project}',
+                    client_key TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    version TEXT NOT NULL DEFAULT '',
+                    transport TEXT NOT NULL DEFAULT 'http',
+                    protocol_version TEXT NOT NULL DEFAULT '',
+                    agent_hint TEXT,
+                    last_method TEXT NOT NULL DEFAULT '',
+                    last_tool TEXT,
+                    call_count INTEGER NOT NULL DEFAULT 0,
+                    error_count INTEGER NOT NULL DEFAULT 0,
+                    first_seen_iso TEXT NOT NULL,
+                    last_seen_at REAL NOT NULL,
+                    last_seen_iso TEXT NOT NULL,
+                    PRIMARY KEY (project, client_key)
+                );
+
+                CREATE TABLE IF NOT EXISTS mcp_calls (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project TEXT NOT NULL DEFAULT '{self.default_project}',
+                    client_key TEXT NOT NULL,
+                    transport TEXT NOT NULL DEFAULT 'http',
+                    method TEXT NOT NULL,
+                    tool_name TEXT,
+                    agent_hint TEXT,
+                    status TEXT NOT NULL DEFAULT 'ok',
+                    duration_ms REAL NOT NULL DEFAULT 0,
+                    created_iso TEXT NOT NULL
+                );
+                """
+            )
+            # Migrate pre-project-scoping databases safely and idempotently.
+            self._migrate_project_columns(conn)
+            conn.executescript(
+                """
+                CREATE INDEX IF NOT EXISTS idx_messages_project_recipient
+                    ON messages (project, recipient, id);
+                CREATE INDEX IF NOT EXISTS idx_tasks_project_status
+                    ON tasks (project, status, id);
+                CREATE INDEX IF NOT EXISTS idx_mcp_calls_project
+                    ON mcp_calls (project, id);
+                """
+            )
+
+    def _migrate_project_columns(self, conn: sqlite3.Connection) -> None:
+        dp = self.default_project
+
+        if "project" not in self._columns(conn, "agents"):
+            conn.execute("ALTER TABLE agents RENAME TO agents_legacy")
+            conn.execute(
+                """
+                CREATE TABLE agents (
+                    project TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    branch TEXT,
+                    worktree TEXT,
+                    summary TEXT,
+                    updated_at REAL NOT NULL,
+                    updated_iso TEXT NOT NULL,
+                    PRIMARY KEY (project, name)
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO agents (project, name, status, branch, worktree, summary, updated_at, updated_iso)
+                SELECT ?, name, status, branch, worktree, summary, updated_at, updated_iso FROM agents_legacy
+                """,
+                (dp,),
+            )
+            conn.execute("DROP TABLE agents_legacy")
+
+        if "project" not in self._columns(conn, "locks"):
+            conn.execute("ALTER TABLE locks RENAME TO locks_legacy")
+            conn.execute(
+                """
+                CREATE TABLE locks (
+                    project TEXT NOT NULL,
+                    resource TEXT NOT NULL,
+                    owner TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    created_iso TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    expires_iso TEXT NOT NULL,
+                    PRIMARY KEY (project, resource)
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO locks (project, resource, owner, reason, created_at, created_iso, expires_at, expires_iso)
+                SELECT ?, resource, owner, reason, created_at, created_iso, expires_at, expires_iso FROM locks_legacy
+                """,
+                (dp,),
+            )
+            conn.execute("DROP TABLE locks_legacy")
+
+        if "project" not in self._columns(conn, "tasks"):
+            conn.execute(f"ALTER TABLE tasks ADD COLUMN project TEXT NOT NULL DEFAULT '{dp}'")
+
+        if "project" not in self._columns(conn, "messages"):
+            conn.execute(f"ALTER TABLE messages ADD COLUMN project TEXT NOT NULL DEFAULT '{dp}'")
+
+        if "project" not in self._columns(conn, "mcp_clients"):
+            conn.execute("ALTER TABLE mcp_clients RENAME TO mcp_clients_legacy")
+            conn.execute(
+                """
+                CREATE TABLE mcp_clients (
+                    project TEXT NOT NULL,
+                    client_key TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    version TEXT NOT NULL DEFAULT '',
+                    transport TEXT NOT NULL DEFAULT 'http',
+                    protocol_version TEXT NOT NULL DEFAULT '',
+                    agent_hint TEXT,
+                    last_method TEXT NOT NULL DEFAULT '',
+                    last_tool TEXT,
+                    call_count INTEGER NOT NULL DEFAULT 0,
+                    error_count INTEGER NOT NULL DEFAULT 0,
+                    first_seen_iso TEXT NOT NULL,
+                    last_seen_at REAL NOT NULL,
+                    last_seen_iso TEXT NOT NULL,
+                    PRIMARY KEY (project, client_key)
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO mcp_clients (
+                    project, client_key, name, version, transport, protocol_version,
+                    agent_hint, last_method, last_tool, call_count, error_count,
+                    first_seen_iso, last_seen_at, last_seen_iso
+                )
+                SELECT ?, client_key, name, version, transport, protocol_version,
+                       agent_hint, last_method, last_tool, call_count, error_count,
+                       first_seen_iso, last_seen_at, last_seen_iso
+                FROM mcp_clients_legacy
+                """,
+                (dp,),
+            )
+            conn.execute("DROP TABLE mcp_clients_legacy")
+
+        if "project" not in self._columns(conn, "mcp_calls"):
+            conn.execute(f"ALTER TABLE mcp_calls ADD COLUMN project TEXT NOT NULL DEFAULT '{dp}'")
+
+    def _append_event(self, event_type: str, actor: str, project: str, data: dict[str, Any]) -> None:
+        record = {
+            "ts": _utc_now_iso(),
+            "project": project,
+            "type": event_type,
+            "actor": actor,
+            "data": data,
+        }
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        fd = os.open(self.events_path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o644)
+        try:
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    fh.write(line)
+                    fh.flush()
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+
+    def _reap_expired_locks(self, conn: sqlite3.Connection, now: float) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            "SELECT project, resource, owner, expires_iso FROM locks WHERE expires_at <= ?",
+            (now,),
+        ).fetchall()
+        if rows:
+            conn.execute("DELETE FROM locks WHERE expires_at <= ?", (now,))
+        return [dict(r) for r in rows]
+
+    def _touch_agent(self, conn: sqlite3.Connection, project: str, agent: str, now: float) -> None:
+        iso = _utc_now_iso(now)
+        conn.execute(
+            """
+            INSERT INTO agents (project, name, status, updated_at, updated_iso)
+            VALUES (?, ?, 'active', ?, ?)
+            ON CONFLICT(project, name) DO UPDATE SET
+                updated_at = excluded.updated_at,
+                updated_iso = excluded.updated_iso
+            """,
+            (project, agent, now, iso),
+        )
+
+    def list_projects(self) -> dict[str, Any]:
+        with self._read_conn() as conn:
+            names: set[str] = {self.default_project}
+            for tbl in ("agents", "locks", "tasks", "messages", "mcp_clients"):
+                for row in conn.execute(f"SELECT DISTINCT project FROM {tbl}").fetchall():
+                    if row[0]:
+                        names.add(row[0])
+
+            items: list[dict[str, Any]] = []
+            for p in sorted(names):
+                agents_n = conn.execute("SELECT COUNT(*) FROM agents WHERE project = ?", (p,)).fetchone()[0]
+                locks_n = conn.execute("SELECT COUNT(*) FROM locks WHERE project = ?", (p,)).fetchone()[0]
+                tasks_n = conn.execute(
+                    "SELECT COUNT(*) FROM tasks WHERE project = ? AND status NOT IN ('done', 'cancelled')", (p,)
+                ).fetchone()[0]
+                msgs_n = conn.execute("SELECT COUNT(*) FROM messages WHERE project = ?", (p,)).fetchone()[0]
+                mcp_n = conn.execute("SELECT COUNT(*) FROM mcp_clients WHERE project = ?", (p,)).fetchone()[0]
+                items.append(
+                    {
+                        "name": p,
+                        "agents": agents_n,
+                        "locks": locks_n,
+                        "open_tasks": tasks_n,
+                        "messages": msgs_n,
+                        "mcp_clients": mcp_n,
+                    }
+                )
+        return {"default_project": self.default_project, "projects": items}
+
+    def heartbeat(
+        self,
+        agent: str,
+        status: str = "active",
+        branch: str | None = None,
+        worktree: str | None = None,
+        summary: str | None = None,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        proj = self._resolve_project(project)
+        agent = _validate_identifier(agent, "agent")
+        if status not in VALID_AGENT_STATUSES:
+            raise ValidationError(f"status must be one of: {', '.join(VALID_AGENT_STATUSES)}")
+        now = time.time()
+        iso = _utc_now_iso(now)
+        with self._write_tx() as conn:
+            existing = conn.execute(
+                "SELECT * FROM agents WHERE project = ? AND name = ?",
+                (proj, agent),
+            ).fetchone()
+            final_branch = branch if branch is not None else (existing["branch"] if existing else None)
+            final_worktree = worktree if worktree is not None else (existing["worktree"] if existing else None)
+            final_summary = summary if summary is not None else (existing["summary"] if existing else None)
+            conn.execute(
+                """
+                INSERT INTO agents (project, name, status, branch, worktree, summary, updated_at, updated_iso)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project, name) DO UPDATE SET
+                    status = excluded.status,
+                    branch = excluded.branch,
+                    worktree = excluded.worktree,
+                    summary = excluded.summary,
+                    updated_at = excluded.updated_at,
+                    updated_iso = excluded.updated_iso
+                """,
+                (proj, agent, status, final_branch, final_worktree, final_summary, now, iso),
+            )
+            row = dict(
+                conn.execute("SELECT * FROM agents WHERE project = ? AND name = ?", (proj, agent)).fetchone()
+            )
+        self._append_event(
+            "heartbeat",
+            agent,
+            proj,
+            {"status": status, "branch": final_branch, "worktree": final_worktree, "summary": final_summary},
+        )
+        return row
+
+    def lock_resource(
+        self,
+        agent: str,
+        resource: str,
+        reason: str = "",
+        ttl_minutes: int = DEFAULT_LOCK_TTL_MINUTES,
+        force: bool = False,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        proj = self._resolve_project(project)
+        agent = _validate_identifier(agent, "agent")
+        resource = _validate_identifier(resource, "resource")
+        if ttl_minutes <= 0 or ttl_minutes > 24 * 60:
+            raise ValidationError("ttl_minutes must be between 1 and 1440.")
+        now = time.time()
+        expires_at = now + ttl_minutes * 60
+        now_iso = _utc_now_iso(now)
+        exp_iso = _utc_now_iso(expires_at)
+
+        with self._write_tx() as conn:
+            expired = self._reap_expired_locks(conn, now)
+            current = conn.execute(
+                "SELECT * FROM locks WHERE project = ? AND resource = ?",
+                (proj, resource),
+            ).fetchone()
+            if current and current["owner"] != agent and not force:
+                rem = max(0, int((current["expires_at"] - now) // 60))
+                raise ConflictError(
+                    f"Resource '{resource}' in project '{proj}' is locked by '{current['owner']}' "
+                    f"(expires in ~{rem}m at {current['expires_iso']}). Reason: {current['reason']}"
+                )
+            conn.execute(
+                """
+                INSERT INTO locks (project, resource, owner, reason, created_at, created_iso, expires_at, expires_iso)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project, resource) DO UPDATE SET
+                    owner = excluded.owner,
+                    reason = excluded.reason,
+                    created_at = excluded.created_at,
+                    created_iso = excluded.created_iso,
+                    expires_at = excluded.expires_at,
+                    expires_iso = excluded.expires_iso
+                """,
+                (proj, resource, agent, reason.strip(), now, now_iso, expires_at, exp_iso),
+            )
+            self._touch_agent(conn, proj, agent, now)
+            result = dict(
+                conn.execute("SELECT * FROM locks WHERE project = ? AND resource = ?", (proj, resource)).fetchone()
+            )
+
+        for item in expired:
+            self._append_event("lock.expired", "system", item["project"], item)
+        self._append_event(
+            "lock.acquire",
+            agent,
+            proj,
+            {"resource": resource, "reason": reason.strip(), "ttl_minutes": ttl_minutes, "expires_iso": exp_iso, "force": force},
+        )
+        return result
+
+    def release_resource(
+        self,
+        agent: str,
+        resource: str,
+        force: bool = False,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        proj = self._resolve_project(project)
+        agent = _validate_identifier(agent, "agent")
+        resource = _validate_identifier(resource, "resource")
+        now = time.time()
+        with self._write_tx() as conn:
+            expired = self._reap_expired_locks(conn, now)
+            current = conn.execute(
+                "SELECT * FROM locks WHERE project = ? AND resource = ?",
+                (proj, resource),
+            ).fetchone()
+            if not current:
+                for item in expired:
+                    self._append_event("lock.expired", "system", item["project"], item)
+                raise NotFoundError(f"Resource '{resource}' is not locked in project '{proj}'.")
+            if current["owner"] != agent and not force:
+                raise ConflictError(
+                    f"Resource '{resource}' in project '{proj}' is locked by '{current['owner']}', "
+                    f"not '{agent}'. Use force=True to override."
+                )
+            conn.execute("DELETE FROM locks WHERE project = ? AND resource = ?", (proj, resource))
+            self._touch_agent(conn, proj, agent, now)
+            released = dict(current)
+
+        for item in expired:
+            self._append_event("lock.expired", "system", item["project"], item)
+        self._append_event("lock.release", agent, proj, {"resource": resource, "previous_owner": released["owner"], "force": force})
+        return released
+
+    def create_task(
+        self,
+        creator: str,
+        title: str,
+        details: str = "",
+        files: list[str] | None = None,
+        assigned_to: str | None = None,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        proj = self._resolve_project(project)
+        creator = _validate_identifier(creator, "creator")
+        title = title.strip()
+        if not title:
+            raise ValidationError("Task title must not be empty.")
+        if assigned_to is not None and assigned_to.strip():
+            assigned_to = _validate_identifier(assigned_to, "assigned_to")
+        else:
+            assigned_to = None
+        files_list = [f.strip() for f in (files or []) if f.strip()]
+        now = time.time()
+        iso = _utc_now_iso(now)
+
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO tasks (
+                    project, title, details, files_json, created_by, assigned_to,
+                    status, created_at, created_iso, updated_at, updated_iso
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)
+                """,
+                (proj, title, details.strip(), json.dumps(files_list), creator, assigned_to, now, iso, now, iso),
+            )
+            task_id = cur.lastrowid
+            self._touch_agent(conn, proj, creator, now)
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            task = self._format_task(row)
+
+        self._append_event(
+            "task.create",
+            creator,
+            proj,
+            {"id": task["id"], "title": task["title"], "assigned_to": assigned_to, "files": files_list},
+        )
+        return task
+
+    def claim_task(self, agent: str, task_id: int, project: str | None = None) -> dict[str, Any]:
+        agent = _validate_identifier(agent, "agent")
+        now = time.time()
+        iso = _utc_now_iso(now)
+        with self._write_tx() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if not row:
+                raise NotFoundError(f"Task #{task_id} not found.")
+            if project is not None and project.strip() and row["project"] != self._resolve_project(project):
+                raise NotFoundError(f"Task #{task_id} not found in project '{project}'.")
+            proj = row["project"]
+            if row["status"] == "claimed" and row["claimed_by"] == agent:
+                return self._format_task(row)
+            if row["status"] != "open":
+                holder = row["claimed_by"] or row["status"]
+                raise ConflictError(f"Task #{task_id} cannot be claimed (status={row['status']}, held_by={holder}).")
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'claimed', claimed_by = ?, updated_at = ?, updated_iso = ?
+                WHERE id = ?
+                """,
+                (agent, now, iso, task_id),
+            )
+            self._touch_agent(conn, proj, agent, now)
+            task = self._format_task(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+
+        self._append_event("task.claim", agent, proj, {"id": task_id, "title": task["title"]})
+        return task
+
+    def update_task(
+        self,
+        agent: str,
+        task_id: int,
+        status: str,
+        result: str | None = None,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        agent = _validate_identifier(agent, "agent")
+        if status not in VALID_TASK_STATUSES:
+            raise ValidationError(f"status must be one of: {', '.join(VALID_TASK_STATUSES)}")
+        now = time.time()
+        iso = _utc_now_iso(now)
+        with self._write_tx() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if not row:
+                raise NotFoundError(f"Task #{task_id} not found.")
+            if project is not None and project.strip() and row["project"] != self._resolve_project(project):
+                raise NotFoundError(f"Task #{task_id} not found in project '{project}'.")
+            proj = row["project"]
+            claimed_by = None if status == "open" else (row["claimed_by"] or agent)
+            final_result = result.strip() if result is not None else row["result"]
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = ?, claimed_by = ?, result = ?, updated_at = ?, updated_iso = ?
+                WHERE id = ?
+                """,
+                (status, claimed_by, final_result, now, iso, task_id),
+            )
+            self._touch_agent(conn, proj, agent, now)
+            task = self._format_task(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+
+        self._append_event("task.update", agent, proj, {"id": task_id, "status": status, "result": final_result})
+        return task
+
+    def list_tasks(
+        self,
+        status: str | None = None,
+        assigned_to: str | None = None,
+        include_closed: bool = False,
+        project: str | None = None,
+    ) -> list[dict[str, Any]]:
+        proj = self._resolve_project(project, allow_all=True)
+        clauses: list[str] = []
+        params: list[Any] = []
+        if proj != "all":
+            clauses.append("project = ?")
+            params.append(proj)
+        if status:
+            if status not in VALID_TASK_STATUSES:
+                raise ValidationError(f"status must be one of: {', '.join(VALID_TASK_STATUSES)}")
+            clauses.append("status = ?")
+            params.append(status)
+        elif not include_closed:
+            clauses.append("status NOT IN ('done', 'cancelled')")
+        if assigned_to:
+            clauses.append("(assigned_to = ? OR assigned_to IS NULL OR claimed_by = ?)")
+            params.extend([assigned_to, assigned_to])
+
+        sql = "SELECT * FROM tasks"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY id ASC"
+        with self._read_conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._format_task(r) for r in rows]
+
+    def send_message(
+        self,
+        sender: str,
+        recipient: str,
+        body: str,
+        subject: str = "",
+        kind: str = "note",
+        reply_to: int | None = None,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        proj = self._resolve_project(project)
+        sender = _validate_identifier(sender, "sender")
+        recipient = _validate_identifier(recipient, "recipient")
+        if kind not in VALID_MESSAGE_KINDS:
+            raise ValidationError(f"kind must be one of: {', '.join(VALID_MESSAGE_KINDS)}")
+        body = body.strip()
+        if not body:
+            raise ValidationError("Message body must not be empty.")
+        now = time.time()
+        iso = _utc_now_iso(now)
+
+        with self._write_tx() as conn:
+            if reply_to is not None:
+                exists = conn.execute("SELECT 1 FROM messages WHERE id = ?", (reply_to,)).fetchone()
+                if not exists:
+                    raise NotFoundError(f"reply_to message #{reply_to} not found.")
+            cur = conn.execute(
+                """
+                INSERT INTO messages (project, sender, recipient, kind, subject, body, reply_to, created_at, created_iso)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (proj, sender, recipient, kind, subject.strip(), body, reply_to, now, iso),
+            )
+            msg_id = cur.lastrowid
+            self._touch_agent(conn, proj, sender, now)
+            msg = dict(conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone())
+
+        self._append_event(
+            "message.send",
+            sender,
+            proj,
+            {"id": msg["id"], "to": recipient, "kind": kind, "subject": subject.strip(), "reply_to": reply_to},
+        )
+        return msg
+
+    def check_inbox(
+        self,
+        agent: str,
+        unread_only: bool = True,
+        limit: int = 50,
+        mark_read: bool = False,
+        project: str | None = None,
+    ) -> list[dict[str, Any]]:
+        proj = self._resolve_project(project, allow_all=True)
+        agent = _validate_identifier(agent, "agent")
+        limit = max(1, min(limit, 200))
+        clauses = ["(m.recipient = ? OR m.recipient = 'all')", "m.sender != ?"]
+        params: list[Any] = [agent, agent, agent]
+        if proj != "all":
+            clauses.append("m.project = ?")
+            params.append(proj)
+        if unread_only:
+            clauses.append("r.message_id IS NULL")
+        params.append(limit)
+        sql = f"""
+            SELECT m.*,
+                   CASE WHEN r.message_id IS NOT NULL THEN 1 ELSE 0 END AS is_read
+            FROM messages m
+            LEFT JOIN message_reads r
+                ON r.message_id = m.id AND r.agent = ?
+            WHERE {' AND '.join(clauses)}
+            ORDER BY m.id ASC LIMIT ?
+        """
+
+        if mark_read:
+            now = time.time()
+            with self._write_tx() as conn:
+                rows = conn.execute(sql, params).fetchall()
+                unread_ids = [r["id"] for r in rows if not r["is_read"]]
+                for msg_id in unread_ids:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO message_reads (message_id, agent, read_at) VALUES (?, ?, ?)",
+                        (msg_id, agent, now),
+                    )
+                messages = [dict(r) | {"is_read": True} for r in rows]
+        else:
+            with self._read_conn() as conn:
+                rows = conn.execute(sql, params).fetchall()
+                messages = [dict(r) | {"is_read": bool(r["is_read"])} for r in rows]
+        return messages
+
+    def ack_messages(self, agent: str, message_ids: list[int], project: str | None = None) -> int:
+        proj = self._resolve_project(project, allow_all=True)
+        agent = _validate_identifier(agent, "agent")
+        now = time.time()
+        count = 0
+        acked_projects: set[str] = set()
+        with self._write_tx() as conn:
+            for msg_id in message_ids:
+                row = conn.execute(
+                    "SELECT id, project FROM messages WHERE id = ? AND (recipient = ? OR recipient = 'all')",
+                    (msg_id, agent),
+                ).fetchone()
+                if not row:
+                    continue
+                if proj != "all" and row["project"] != proj:
+                    continue
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO message_reads (message_id, agent, read_at) VALUES (?, ?, ?)",
+                    (msg_id, agent, now),
+                )
+                if cur.rowcount:
+                    count += cur.rowcount
+                    acked_projects.add(row["project"])
+            touch_proj = self.default_project if proj == "all" else proj
+            self._touch_agent(conn, touch_proj, agent, now)
+        if count:
+            event_proj = next(iter(acked_projects)) if len(acked_projects) == 1 else (proj if proj != "all" else self.default_project)
+            self._append_event("message.ack", agent, event_proj, {"message_ids": message_ids, "acked": count})
+        return count
+
+    def wait_for_message(
+        self,
+        agent: str,
+        timeout_seconds: float = 30.0,
+        poll_interval: float = 0.5,
+        mark_read: bool = False,
+        project: str | None = None,
+    ) -> list[dict[str, Any]]:
+        proj = self._resolve_project(project, allow_all=True)
+        agent = _validate_identifier(agent, "agent")
+        timeout_seconds = max(0.1, min(float(timeout_seconds), MAX_WAIT_SECONDS))
+        poll_interval = max(0.1, min(float(poll_interval), 5.0))
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            msgs = self.check_inbox(agent, unread_only=True, mark_read=mark_read, project=proj)
+            if msgs:
+                return msgs
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return []
+            time.sleep(min(poll_interval, remaining))
+
+    def get_status(
+        self,
+        stale_minutes: int = DEFAULT_STALE_MINUTES,
+        include_closed_tasks: bool = False,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        proj = self._resolve_project(project, allow_all=True)
+        now = time.time()
+        stale_seconds = max(1, stale_minutes) * 60
+        with self._write_tx() as conn:
+            expired = self._reap_expired_locks(conn, now)
+            if proj == "all":
+                agent_rows = conn.execute("SELECT * FROM agents ORDER BY project ASC, name ASC").fetchall()
+                lock_rows = conn.execute("SELECT * FROM locks ORDER BY project ASC, resource ASC").fetchall()
+                task_rows = (
+                    conn.execute("SELECT * FROM tasks ORDER BY id ASC").fetchall()
+                    if include_closed_tasks
+                    else conn.execute("SELECT * FROM tasks WHERE status NOT IN ('done', 'cancelled') ORDER BY id ASC").fetchall()
+                )
+            else:
+                agent_rows = conn.execute("SELECT * FROM agents WHERE project = ? ORDER BY name ASC", (proj,)).fetchall()
+                lock_rows = conn.execute("SELECT * FROM locks WHERE project = ? ORDER BY resource ASC", (proj,)).fetchall()
+                task_rows = (
+                    conn.execute("SELECT * FROM tasks WHERE project = ? ORDER BY id ASC", (proj,)).fetchall()
+                    if include_closed_tasks
+                    else conn.execute(
+                        "SELECT * FROM tasks WHERE project = ? AND status NOT IN ('done', 'cancelled') ORDER BY id ASC",
+                        (proj,),
+                    ).fetchall()
+                )
+
+            agents: list[dict[str, Any]] = []
+            for r in agent_rows:
+                a_proj = r["project"]
+                name = r["name"]
+                unread = conn.execute(
+                    """
+                    SELECT COUNT(*) FROM messages m
+                    LEFT JOIN message_reads mr
+                        ON mr.message_id = m.id AND mr.agent = ?
+                    WHERE m.project = ?
+                      AND (m.recipient = ? OR m.recipient = 'all')
+                      AND m.sender != ?
+                      AND mr.message_id IS NULL
+                    """,
+                    (name, a_proj, name, name),
+                ).fetchone()[0]
+                age_min = round(max(0.0, (now - r["updated_at"]) / 60.0), 1)
+                agents.append(
+                    {
+                        "project": a_proj,
+                        "name": name,
+                        "status": r["status"],
+                        "branch": r["branch"],
+                        "worktree": r["worktree"],
+                        "summary": r["summary"],
+                        "updated_iso": r["updated_iso"],
+                        "age_minutes": age_min,
+                        "stale": (now - r["updated_at"]) > stale_seconds,
+                        "unread_messages": unread,
+                    }
+                )
+
+            locks = [
+                {
+                    "project": r["project"],
+                    "resource": r["resource"],
+                    "owner": r["owner"],
+                    "reason": r["reason"],
+                    "created_iso": r["created_iso"],
+                    "expires_iso": r["expires_iso"],
+                    "remaining_minutes": round(max(0.0, (r["expires_at"] - now) / 60.0), 1),
+                }
+                for r in lock_rows
+            ]
+            tasks = [self._format_task(r) for r in task_rows]
+
+        for item in expired:
+            self._append_event("lock.expired", "system", item["project"], item)
+
+        return {
+            "board_dir": str(self.board_dir),
+            "project": proj,
+            "default_project": self.default_project,
+            "generated_at": _utc_now_iso(now),
+            "agents": agents,
+            "locks": locks,
+            "tasks": tasks,
+        }
+
+    def read_events(self, limit: int = 30, project: str | None = None) -> list[dict[str, Any]]:
+        proj = self._resolve_project(project, allow_all=True)
+        if not self.events_path.is_file():
+            return []
+        with self.events_path.open("r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+        out: list[dict[str, Any]] = []
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            ev_proj = ev.get("project") or self.default_project
+            if proj != "all" and ev_proj != proj:
+                continue
+            ev["project"] = ev_proj
+            out.append(ev)
+        return out[-max(1, limit) :]
+
+    def list_messages(
+        self,
+        agent: str | None = None,
+        limit: int = 100,
+        project: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return recent messages (filtered by project and/or sender/recipient)."""
+        proj = self._resolve_project(project, allow_all=True)
+        limit = max(1, min(limit, 500))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if proj != "all":
+            clauses.append("m.project = ?")
+            params.append(proj)
+        if agent and agent != "all":
+            agent = _validate_identifier(agent, "agent")
+            clauses.append("(m.sender = ? OR m.recipient = ? OR m.recipient = 'all')")
+            params.extend([agent, agent])
+        params.append(limit)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT m.*,
+                   (SELECT GROUP_CONCAT(r.agent, ',') FROM message_reads r WHERE r.message_id = m.id) AS read_by
+            FROM messages m
+            {where_sql}
+            ORDER BY m.id DESC
+            LIMIT ?
+        """
+        with self._read_conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            rb = d.pop("read_by", None)
+            d["read_by"] = rb.split(",") if rb else []
+            out.append(d)
+        return out
+
+    def record_mcp_activity(
+        self,
+        *,
+        client_name: str,
+        client_version: str = "",
+        transport: str = "http",
+        protocol_version: str = "",
+        method: str,
+        tool_name: str | None = None,
+        agent_hint: str | None = None,
+        is_error: bool = False,
+        duration_ms: float = 0.0,
+        project: str | None = None,
+    ) -> None:
+        proj = self._resolve_project(project)
+        safe_name = (client_name or "unknown").strip()[:80]
+        safe_transport = "stdio" if transport == "stdio" else "http"
+        safe_key = f"{safe_transport}:{safe_name}"
+        now = time.time()
+        iso = _utc_now_iso(now)
+        err_inc = 1 if is_error else 0
+
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO mcp_clients (
+                    project, client_key, name, version, transport, protocol_version,
+                    agent_hint, last_method, last_tool, call_count, error_count,
+                    first_seen_iso, last_seen_at, last_seen_iso
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                ON CONFLICT(project, client_key) DO UPDATE SET
+                    version = CASE WHEN excluded.version != '' THEN excluded.version ELSE mcp_clients.version END,
+                    protocol_version = CASE WHEN excluded.protocol_version != '' THEN excluded.protocol_version ELSE mcp_clients.protocol_version END,
+                    agent_hint = COALESCE(excluded.agent_hint, mcp_clients.agent_hint),
+                    last_method = excluded.last_method,
+                    last_tool = COALESCE(excluded.last_tool, mcp_clients.last_tool),
+                    call_count = mcp_clients.call_count + 1,
+                    error_count = mcp_clients.error_count + excluded.error_count,
+                    last_seen_at = excluded.last_seen_at,
+                    last_seen_iso = excluded.last_seen_iso
+                """,
+                (
+                    proj,
+                    safe_key,
+                    safe_name,
+                    (client_version or "").strip()[:40],
+                    safe_transport,
+                    (protocol_version or "").strip()[:24],
+                    agent_hint,
+                    method[:64],
+                    tool_name[:64] if tool_name else None,
+                    err_inc,
+                    iso,
+                    now,
+                    iso,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO mcp_calls (
+                    project, client_key, transport, method, tool_name, agent_hint,
+                    status, duration_ms, created_iso
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    proj,
+                    safe_key,
+                    safe_transport,
+                    method[:64],
+                    tool_name[:64] if tool_name else None,
+                    agent_hint,
+                    "error" if is_error else "ok",
+                    round(max(0.0, float(duration_ms)), 2),
+                    iso,
+                ),
+            )
+            conn.execute(
+                """
+                DELETE FROM mcp_calls
+                WHERE id NOT IN (SELECT id FROM mcp_calls ORDER BY id DESC LIMIT 200)
+                """
+            )
+
+    def get_mcp_info(
+        self,
+        stale_minutes: int = DEFAULT_STALE_MINUTES,
+        limit: int = 50,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        proj = self._resolve_project(project, allow_all=True)
+        now = time.time()
+        stale_seconds = max(1, stale_minutes) * 60
+        limit = max(1, min(limit, 200))
+        with self._read_conn() as conn:
+            if proj == "all":
+                client_rows = conn.execute(
+                    "SELECT * FROM mcp_clients ORDER BY last_seen_at DESC"
+                ).fetchall()
+                call_rows = conn.execute(
+                    "SELECT * FROM mcp_calls ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+                total_calls = conn.execute("SELECT COUNT(*) FROM mcp_calls").fetchone()[0]
+            else:
+                client_rows = conn.execute(
+                    "SELECT * FROM mcp_clients WHERE project = ? ORDER BY last_seen_at DESC",
+                    (proj,),
+                ).fetchall()
+                call_rows = conn.execute(
+                    "SELECT * FROM mcp_calls WHERE project = ? ORDER BY id DESC LIMIT ?",
+                    (proj, limit),
+                ).fetchall()
+                total_calls = conn.execute(
+                    "SELECT COUNT(*) FROM mcp_calls WHERE project = ?",
+                    (proj,),
+                ).fetchone()[0]
+
+        clients = []
+        for r in client_rows:
+            age_min = round(max(0.0, (now - r["last_seen_at"]) / 60.0), 1)
+            clients.append(
+                {
+                    "project": r["project"],
+                    "client_key": r["client_key"],
+                    "name": r["name"],
+                    "version": r["version"],
+                    "transport": r["transport"],
+                    "protocol_version": r["protocol_version"],
+                    "agent_hint": r["agent_hint"],
+                    "last_method": r["last_method"],
+                    "last_tool": r["last_tool"],
+                    "call_count": r["call_count"],
+                    "error_count": r["error_count"],
+                    "first_seen_iso": r["first_seen_iso"],
+                    "last_seen_iso": r["last_seen_iso"],
+                    "age_minutes": age_min,
+                    "stale": (now - r["last_seen_at"]) > stale_seconds,
+                }
+            )
+        return {
+            "project": proj,
+            "clients": clients,
+            "recent_calls": [dict(r) for r in call_rows],
+            "buffered_calls": total_calls,
+        }
+
+    @staticmethod
+    def _format_task(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "project": row["project"],
+            "title": row["title"],
+            "details": row["details"],
+            "files": json.loads(row["files_json"] or "[]"),
+            "created_by": row["created_by"],
+            "assigned_to": row["assigned_to"],
+            "claimed_by": row["claimed_by"],
+            "status": row["status"],
+            "result": row["result"],
+            "created_iso": row["created_iso"],
+            "updated_iso": row["updated_iso"],
+        }
