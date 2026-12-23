@@ -372,8 +372,28 @@ class BoardStore:
             conn.execute("DELETE FROM locks WHERE expires_at <= ?", (now,))
         return [dict(r) for r in rows]
 
-    def _touch_agent(self, conn: sqlite3.Connection, project: str, agent: str, now: float) -> None:
+    def _touch_agent(
+        self,
+        conn: sqlite3.Connection,
+        project: str,
+        agent: str,
+        now: float,
+        status: str | None = None,
+    ) -> None:
         iso = _utc_now_iso(now)
+        if status is not None:
+            conn.execute(
+                """
+                INSERT INTO agents (project, name, status, updated_at, updated_iso)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(project, name) DO UPDATE SET
+                    status = excluded.status,
+                    updated_at = excluded.updated_at,
+                    updated_iso = excluded.updated_iso
+                """,
+                (project, agent, status, now, iso),
+            )
+            return
         conn.execute(
             """
             INSERT INTO agents (project, name, status, updated_at, updated_iso)
@@ -507,7 +527,7 @@ class BoardStore:
                 """,
                 (proj, resource, agent, reason.strip(), now, now_iso, expires_at, exp_iso),
             )
-            self._touch_agent(conn, proj, agent, now)
+            self._touch_agent(conn, proj, agent, now, status="active")
             result = dict(
                 conn.execute("SELECT * FROM locks WHERE project = ? AND resource = ?", (proj, resource)).fetchone()
             )
@@ -627,7 +647,7 @@ class BoardStore:
                 """,
                 (agent, now, iso, task_id),
             )
-            self._touch_agent(conn, proj, agent, now)
+            self._touch_agent(conn, proj, agent, now, status="active")
             task = self._format_task(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
 
         self._append_event("task.claim", agent, proj, {"id": task_id, "title": task["title"]})

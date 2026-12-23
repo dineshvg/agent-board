@@ -44,6 +44,22 @@ class BoardStoreTests(unittest.TestCase):
         status = self.store.get_status(stale_minutes=15)
         self.assertTrue(status["agents"][0]["stale"])
 
+        # Sending a message keeps an idle agent idle; locking or claiming flips it to active.
+        self.store.heartbeat("agy", status="idle")
+        self.store.send_message("agy", "all", "just checking in")
+        st = self.store.get_status()
+        self.assertEqual(next(a for a in st["agents"] if a["name"] == "agy")["status"], "idle")
+
+        self.store.lock_resource("agy", "tmp-lock", reason="working")
+        st = self.store.get_status()
+        self.assertEqual(next(a for a in st["agents"] if a["name"] == "agy")["status"], "active")
+
+        self.store.heartbeat("agy", status="idle")
+        t = self.store.create_task("claude", "Pick this up")
+        self.store.claim_task("agy", t["id"])
+        st = self.store.get_status()
+        self.assertEqual(next(a for a in st["agents"] if a["name"] == "agy")["status"], "active")
+
     def test_lock_conflict_renewal_release_and_expiry(self) -> None:
         self.store.lock_resource("claude", "emulator-5554", reason="UI tests", ttl_minutes=60)
         with self.assertRaises(ConflictError):
