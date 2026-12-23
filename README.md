@@ -112,3 +112,11 @@ All agents, locks, tasks, messages, events, and MCP clients are scoped by `proje
 ```bash
 python3 test_board.py -v
 ```
+
+## Documentation
+
+- [MCP setup](docs/mcp-setup.md): HTTP and stdio setup, project scoping, environment variables
+- [Tools](docs/tools.md): arguments, errors and CLI commands for every MCP tool
+- [Security](docs/security.md): request checks, stored data and limits
+
+Released under the [MIT License](LICENSE).
