@@ -10,7 +10,7 @@ RUN useradd --create-home --uid 10001 board \
     && mkdir -p /data \
     && chown -R board:board /data /app
 
-COPY --chown=board:board store.py mcp_core.py mcp_server.py web_server.py board.py LICENSE ./
+COPY --chown=board:board store.py mcp_core.py mcp_server.py web_server.py board.py remote.py LICENSE ./
 RUN chmod 755 board.py mcp_server.py web_server.py
 
 ENV AGENT_BOARD_DIR=/data \

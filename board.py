@@ -5,16 +5,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 # Allow invoking as `.agents/board/board.py` from any working directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from remote import RemoteBoard  # noqa: E402
 from store import (  # noqa: E402
     DEFAULT_LOCK_TTL_MINUTES,
     DEFAULT_STALE_MINUTES,
     VALID_AGENT_STATUSES,
+    VALID_HANDOFF_REASONS,
     VALID_MESSAGE_KINDS,
     VALID_TASK_STATUSES,
     BoardError,
@@ -44,7 +47,8 @@ def _print_status(status: dict) -> None:
             meta.append(f"wt={a['worktree']}")
         meta_str = f" ({', '.join(meta)})" if meta else ""
         summary = f" — {a['summary']}" if a["summary"] else ""
-        print(f"  - {proj_tag}{a['name']}: {a['status']} ({a['age_minutes']}m ago){stale_tag}{unread_tag}{meta_str}{summary}")
+        limit = f" [limit resets {a['limit_resets_iso']}]" if a.get("limit_resets_iso") else ""
+        print(f"  - {proj_tag}{a['name']}: {a['status']} ({a['age_minutes']}m ago){stale_tag}{limit}{unread_tag}{meta_str}{summary}")
 
     locks = status["locks"]
     print(f"\nLocks ({len(locks)}):")
@@ -101,6 +105,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--branch", default=None)
     sp.add_argument("--worktree", default=None)
     sp.add_argument("--summary", default=None)
+    sp.add_argument("--next", dest="next_steps", default=None, help="Checkpoint: what is left to do")
+    sp.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("handoff", help="Offer your unfinished work to other agents")
+    sp.add_argument("--agent", required=True)
+    sp.add_argument("--next", dest="next_steps", default=None, help="What is done, left and to check")
+    sp.add_argument("--title", default=None)
+    sp.add_argument("--to", dest="assigned_to", default=None)
+    sp.add_argument("--reason", choices=VALID_HANDOFF_REASONS, default="manual")
     sp.add_argument("--json", action="store_true")
 
     sp = sub.add_parser("lock", help="Acquire or renew a resource lock")
@@ -171,6 +184,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--agent", required=True)
     sp.add_argument("--timeout", type=float, default=30.0)
     sp.add_argument("--mark-read", action="store_true")
+    sp.add_argument("--since", dest="since_id", type=int, default=None, help="Only messages newer than this ID")
+    sp.add_argument("--important", action="store_true", help="Only direct, user, handoff and alert messages")
     sp.add_argument("--json", action="store_true")
 
     sp = sub.add_parser("log", help="Show recent events from events.jsonl")
@@ -184,7 +199,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        store = BoardStore(args.board_dir)
+        url = os.environ.get("AGENT_BOARD_URL", "").strip()
+        store = RemoteBoard(url) if url and not args.board_dir else BoardStore(args.board_dir)
         proj = args.project
         if args.cmd == "projects":
             data = store.list_projects()
@@ -201,8 +217,17 @@ def main(argv: list[str] | None = None) -> int:
             data = store.get_status(stale_minutes=args.stale_minutes, include_closed_tasks=args.all_tasks, project=proj)
             _print_json(data) if args.json else _print_status(data)
         elif args.cmd == "heartbeat":
-            data = store.heartbeat(args.agent, args.status, args.branch, args.worktree, args.summary, project=proj)
+            data = store.heartbeat(
+                args.agent, args.status, args.branch, args.worktree, args.summary,
+                project=proj, next_steps=args.next_steps,
+            )
             _print_json(data) if args.json else print(f"Updated {data['name']} ({data['status']}) in {data['project']} at {data['updated_iso']}")
+        elif args.cmd == "handoff":
+            data = store.hand_off(
+                args.agent, next_steps=args.next_steps, title=args.title,
+                assigned_to=args.assigned_to, reason=args.reason, project=proj,
+            )
+            _print_json(data) if args.json else print(f"Handoff #{data['id']} in {data['project']}: {data['title']}")
         elif args.cmd == "lock":
             data = store.lock_resource(args.agent, args.resource, args.reason, args.ttl, args.force, project=proj)
             _print_json(data) if args.json else print(f"Locked {data['resource']} in {data['project']} for {data['owner']} until {data['expires_iso']}")
@@ -239,7 +264,10 @@ def main(argv: list[str] | None = None) -> int:
             count = store.ack_messages(args.agent, args.ids, project=proj)
             _print_json({"acked": count}) if args.json else print(f"Marked {count} message(s) read")
         elif args.cmd == "wait":
-            msgs = store.wait_for_message(args.agent, timeout_seconds=args.timeout, mark_read=args.mark_read, project=proj)
+            msgs = store.wait_for_message(
+                args.agent, timeout_seconds=args.timeout, mark_read=args.mark_read, project=proj,
+                since_id=args.since_id, important_only=args.important,
+            )
             _print_json(msgs) if args.json else _print_messages(msgs)
         elif args.cmd == "log":
             events = store.read_events(args.limit, project=proj)

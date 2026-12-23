@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Add (or remove) the Agent Board hooks in each agent's user settings.
+
+The hooks are copied to ~/.agent-board/hooks, so they keep working whatever
+branch this repository is on. Every settings file is backed up before a change.
+Nothing happens in a project until it has .agents/board.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import time
+from pathlib import Path
+from typing import Any
+
+SOURCE = Path(__file__).resolve().parent
+MARK = "board_hook.py"
+AGENTS = ("claude", "agy", "opencode")
+
+
+class Installer:
+    def __init__(self, home: Path) -> None:
+        self.home = home
+        self.hooks = home / ".agent-board" / "hooks"
+        self.script = self.hooks / MARK
+        self.stamp = time.strftime("%Y%m%d-%H%M%S")
+
+    def command(self, agent: str, event: str) -> str:
+        return f'python3 "{self.script}" {agent} {event}'
+
+    def copy_files(self) -> None:
+        self.hooks.mkdir(parents=True, exist_ok=True)
+        for source in (SOURCE / MARK, SOURCE.parent / "remote.py", SOURCE.parent / "store.py"):
+            shutil.copy2(source, self.hooks / source.name)
+
+    def _read(self, path: Path) -> dict[str, Any]:
+        if not path.exists():
+            return {}
+        # A file we can't parse is left alone rather than overwritten.
+        return json.loads(path.read_text(encoding="utf-8") or "{}")
+
+    def _write(self, path: Path, data: dict[str, Any]) -> None:
+        if path.exists():
+            backups = self.home / ".agent-board" / "backups"
+            backups.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, backups / f"{path.parent.name}-{path.name}.{self.stamp}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+    def claude(self, remove: bool) -> Path:
+        path = self.home / ".claude" / "settings.json"
+        data = self._read(path)
+        before = json.dumps(data, sort_keys=True)
+        hooks = data.get("hooks", {})
+        # Drop our own earlier entries first, so installing twice adds nothing.
+        for event in list(hooks):
+            groups = []
+            for group in hooks[event]:
+                kept = [h for h in group.get("hooks", []) if MARK not in h.get("command", "")]
+                if kept:
+                    groups.append({**group, "hooks": kept})
+            if groups:
+                hooks[event] = groups
+            else:
+                del hooks[event]
+        if MARK in data.get("statusLine", {}).get("command", ""):
+            del data["statusLine"]
+        if not remove:
+            def add(event: str, name: str, matcher: str | None = None, **more: Any) -> None:
+                entry = {"type": "command", "command": self.command("claude", name), **more}
+                group: dict[str, Any] = {"hooks": [entry]}
+                if matcher:
+                    group["matcher"] = matcher
+                hooks.setdefault(event, []).append(group)
+
+            add("SessionStart", "session-start", timeout=30)
+            add("UserPromptSubmit", "prompt", timeout=30)
+            add("PostToolUse", "post-tool", timeout=30)
+            add("StopFailure", "stop-failure", matcher="rate_limit", timeout=30)
+            add("Stop", "watch", asyncRewake=True, timeout=8 * 60 * 60)
+            add("SessionEnd", "session-end", timeout=10)
+            if "statusLine" not in data:
+                data["statusLine"] = {"type": "command", "command": self.command("claude", "statusline")}
+            else:
+                print("Claude Code already has a status line: kept it, so there is no 85% warning for Claude.")
+        if hooks:
+            data["hooks"] = hooks
+        else:
+            data.pop("hooks", None)
+        if json.dumps(data, sort_keys=True) != before:
+            self._write(path, data)
+        return path
+
+    def agy(self, remove: bool) -> Path:
+        path = self.home / ".gemini" / "config" / "hooks.json"
+        data = self._read(path)
+        before = json.dumps(data, sort_keys=True)
+        data.pop("agent-board", None)
+        if not remove:
+            def entry(event: str) -> list[dict[str, Any]]:
+                return [{"type": "command", "command": self.command("agy", event), "timeout": 30}]
+
+            data["agent-board"] = {
+                "SessionStart": entry("session-start"),
+                "PreInvocation": entry("pre-invocation"),
+                "Stop": entry("stop"),
+            }
+        if json.dumps(data, sort_keys=True) != before:
+            self._write(path, data)
+        return path
+
+    def opencode(self, remove: bool) -> Path:
+        path = self.home / ".config" / "opencode" / "plugins" / "agent-board.js"
+        if remove:
+            path.unlink(missing_ok=True)
+        else:
+            text = (SOURCE / "opencode-plugin.js").read_text(encoding="utf-8")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text.replace("__BOARD_HOOK__", str(self.script)), encoding="utf-8")
+        return path
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("agents", nargs="*", choices=[*AGENTS, []], help="Default: all of them")
+    parser.add_argument("--uninstall", action="store_true")
+    parser.add_argument("--home", type=Path, default=Path.home(), help="For testing")
+    args = parser.parse_args(argv)
+
+    installer = Installer(args.home)
+    if not args.uninstall:
+        installer.copy_files()
+    for agent in args.agents or AGENTS:
+        path = getattr(installer, agent)(args.uninstall)
+        print(f"{'Removed from' if args.uninstall else 'Installed in'} {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

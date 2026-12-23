@@ -210,6 +210,125 @@ class BoardStoreTests(unittest.TestCase):
             self.assertEqual(msgs[0]["body"], "legacy msg")
 
 
+class HandoffTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = BoardStore(self._tmp.name, default_project="repo")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _working_agent(self) -> None:
+        self.store.heartbeat("opencode", branch="feat/x", worktree="/w", next_steps="Run test 3, then open the PR")
+        self.store.lock_resource("opencode", "path:ui-tests/")
+        self.store.lock_resource("opencode", "device:pixel", project="global")
+
+    def test_limit_handoff_uses_checkpoint_and_is_not_repeated(self) -> None:
+        self._working_agent()
+        first = self.store.hand_off("opencode", reason="limit_soon", resets_at=time.time() + 600)
+        again = self.store.hand_off("opencode", reason="limit_reached", next_steps="Only the PR is left")
+        self.assertEqual(first["id"], again["id"])
+        self.assertTrue(first["created"])
+        self.assertFalse(again["created"])
+        self.assertEqual(first["details"], "Run test 3, then open the PR")
+        self.assertEqual(again["details"], "Only the PR is left")
+        self.assertEqual(again["branch"], "feat/x")
+        self.assertEqual(len(self.store.check_inbox("claude")), 1)
+        agent = self.store.get_status()["agents"][0]
+        self.assertEqual(agent["status"], "limited")
+        self.assertIsNotNone(agent["limit_resets_iso"])
+        # Working again clears the limit.
+        self.store.heartbeat("opencode")
+        self.assertIsNone(self.store.get_status()["agents"][0]["limit_resets_iso"])
+
+    def test_only_one_agent_takes_over_and_locks_move(self) -> None:
+        self._working_agent()
+        task = self.store.hand_off("opencode", reason="limit_reached")
+        results: list[str] = []
+
+        def claim(name: str) -> None:
+            try:
+                self.store.claim_task(name, task["id"])
+                results.append(name)
+            except ConflictError:
+                pass
+
+        threads = [threading.Thread(target=claim, args=(n,)) for n in ("agy", "claude")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(results), 1)
+        owners = {lk["resource"]: lk["owner"] for lk in self.store.get_status(project="all")["locks"]}
+        self.assertEqual(owners, {"path:ui-tests/": results[0], "device:pixel": results[0]})
+        told = self.store.check_inbox("opencode")
+        self.assertIn(results[0], told[-1]["subject"])
+        # A late limit hook from the first agent doesn't offer the same work again.
+        late = self.store.hand_off("opencode", reason="limit_reached", only_if_uncovered=True)
+        self.assertEqual(late["id"], task["id"])
+        self.assertEqual(len(self.store.list_tasks()), 1)
+
+    def test_handing_on_closes_the_handoff_that_was_taken_over(self) -> None:
+        self._working_agent()
+        first = self.store.hand_off("opencode", reason="limit_reached")
+        self.store.claim_task("agy", first["id"])
+        second = self.store.hand_off("agy", reason="limit_soon")
+        self.assertEqual([t["id"] for t in self.store.list_tasks()], [second["id"]])
+        self.assertEqual({lk["resource"] for lk in second["locks"]}, {"path:ui-tests/", "device:pixel"})
+
+    def test_lock_held_by_a_third_agent_stays(self) -> None:
+        self._working_agent()
+        task = self.store.hand_off("opencode")
+        self.store.lock_resource("copilot", "path:ui-tests/", force=True)
+        claimed = self.store.claim_task("agy", task["id"])
+        self.assertEqual(claimed["moved_locks"], ["device:pixel"])
+        self.assertEqual(claimed["skipped_locks"], ["path:ui-tests/ (held by copilot)"])
+
+    def test_important_wait_skips_old_and_unimportant_messages(self) -> None:
+        self.store.send_message("agy", "claude", "old")
+        since = self.store.get_status()["last_message_id"]
+        self.store.send_message("agy", "all", "chatter")
+        self.assertEqual(
+            self.store.wait_for_message("claude", timeout_seconds=0.1, since_id=since, important_only=True), []
+        )
+        self.store.send_message("human", "all", "stop")
+        self.store.send_message("agy", "claude", "your turn")
+        got = self.store.wait_for_message("claude", timeout_seconds=0.1, since_id=since, important_only=True)
+        self.assertEqual([m["body"] for m in got], ["stop", "your turn"])
+
+    def test_database_without_handoff_columns_upgrades(self) -> None:
+        with self.store._write_tx() as conn:
+            for table, column in (("agents", "next_steps"), ("agents", "limit_used_percent"),
+                                  ("agents", "limit_resets_at"), ("tasks", "kind"), ("tasks", "handoff_from"),
+                                  ("tasks", "branch"), ("tasks", "worktree"), ("tasks", "locks_json")):
+                conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+        upgraded = BoardStore(self._tmp.name, default_project="repo")
+        upgraded.heartbeat("agy", next_steps="x")
+        self.assertEqual(upgraded.create_task("agy", "t")["kind"], "task")
+
+    def test_cli_and_http_reach_a_running_server(self) -> None:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.store))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        env = {**os.environ, "AGENT_BOARD_URL": url, "AGENT_BOARD_DIR": str(Path(self._tmp.name) / "unused")}
+        try:
+            def cli(*args: str) -> str:
+                return subprocess.run(
+                    [sys.executable, str(BOARD_DIR / "board.py"), *args],
+                    env=env, capture_output=True, text=True, check=True,
+                ).stdout
+
+            cli("heartbeat", "--agent", "opencode", "--next", "finish")
+            self.assertIn("Handoff #1", cli("handoff", "--agent", "opencode", "--reason", "limit_soon"))
+            cli("task", "claim", "--agent", "agy", "1")
+            self.assertEqual(self.store.list_tasks()[0]["claimed_by"], "agy")
+            self.assertIn("limited", cli("status"))
+            self.assertFalse((Path(self._tmp.name) / "unused").exists())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
 class McpAndHttpTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()

@@ -12,6 +12,7 @@ from store import (
     DEFAULT_LOCK_TTL_MINUTES,
     DEFAULT_STALE_MINUTES,
     VALID_AGENT_STATUSES,
+    VALID_HANDOFF_REASONS,
     VALID_MESSAGE_KINDS,
     VALID_TASK_STATUSES,
     BoardStore,
@@ -50,6 +51,29 @@ TOOLS: list[dict[str, Any]] = [
                 "branch": {"type": "string"},
                 "worktree": {"type": "string"},
                 "summary": {"type": "string"},
+                "next_steps": {"type": "string", "description": "Checkpoint: what is left to do. Used if you stop suddenly."},
+                "limit_used_percent": {"type": "number"},
+                "limit_resets_at": {"type": "number", "description": "Unix time when the usage limit resets."},
+            },
+        },
+    },
+    {
+        "name": "hand_off",
+        "description": "Offer your unfinished work to other agents, for example before a usage limit. Stop working afterwards.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["agent"],
+            "properties": {
+                "agent": {"type": "string"},
+                "next_steps": {"type": "string", "description": "What is done, what is left and what to check."},
+                "title": {"type": "string"},
+                "branch": {"type": "string"},
+                "worktree": {"type": "string"},
+                "files": {"type": "array", "items": {"type": "string"}},
+                "assigned_to": {"type": "string"},
+                "reason": {"type": "string", "enum": list(VALID_HANDOFF_REASONS), "default": "manual"},
+                "resets_at": {"type": "number", "description": "Unix time when your usage limit resets."},
+                "only_if_uncovered": {"type": "boolean", "default": False},
             },
         },
     },
@@ -161,6 +185,8 @@ TOOLS: list[dict[str, Any]] = [
                 "unread_only": {"type": "boolean", "default": True},
                 "limit": {"type": "integer", "default": 50},
                 "mark_read": {"type": "boolean", "default": False},
+                "since_id": {"type": "integer", "description": "Only messages newer than this ID."},
+                "important_only": {"type": "boolean", "default": False},
             },
         },
     },
@@ -186,6 +212,8 @@ TOOLS: list[dict[str, Any]] = [
                 "agent": {"type": "string"},
                 "timeout_seconds": {"type": "number", "default": 30},
                 "mark_read": {"type": "boolean", "default": False},
+                "since_id": {"type": "integer", "description": "Only messages newer than this ID."},
+                "important_only": {"type": "boolean", "default": False, "description": "Only direct, user, handoff and alert messages."},
             },
         },
     },
@@ -257,6 +285,10 @@ def _validate_args(name: str, args: dict[str, Any]) -> dict[str, Any]:
     return args
 
 
+def _optional(kind: type, value: Any) -> Any:
+    return None if value is None else kind(value)
+
+
 def call_tool(store: BoardStore, name: str, args: dict[str, Any], default_project: str | None = None) -> Any:
     args = _validate_args(name, args)
     proj = args.get("project") if args.get("project") not in (None, "") else default_project
@@ -275,6 +307,23 @@ def call_tool(store: BoardStore, name: str, args: dict[str, Any], default_projec
             branch=args.get("branch"),
             worktree=args.get("worktree"),
             summary=args.get("summary"),
+            project=proj,
+            next_steps=args.get("next_steps"),
+            limit_used_percent=_optional(float, args.get("limit_used_percent")),
+            limit_resets_at=_optional(float, args.get("limit_resets_at")),
+        )
+    if name == "hand_off":
+        return store.hand_off(
+            agent=str(args["agent"]),
+            next_steps=args.get("next_steps"),
+            title=args.get("title"),
+            branch=args.get("branch"),
+            worktree=args.get("worktree"),
+            files=list(args.get("files") or []),
+            assigned_to=args.get("assigned_to"),
+            reason=str(args.get("reason", "manual")),
+            resets_at=_optional(float, args.get("resets_at")),
+            only_if_uncovered=bool(args.get("only_if_uncovered", False)),
             project=proj,
         )
     if name == "lock_resource":
@@ -340,6 +389,8 @@ def call_tool(store: BoardStore, name: str, args: dict[str, Any], default_projec
             limit=int(args.get("limit", 50)),
             mark_read=bool(args.get("mark_read", False)),
             project=proj,
+            since_id=_optional(int, args.get("since_id")),
+            important_only=bool(args.get("important_only", False)),
         )
     if name == "ack_messages":
         acked = store.ack_messages(
@@ -354,6 +405,8 @@ def call_tool(store: BoardStore, name: str, args: dict[str, Any], default_projec
             timeout_seconds=float(args.get("timeout_seconds", 30)),
             mark_read=bool(args.get("mark_read", False)),
             project=proj,
+            since_id=_optional(int, args.get("since_id")),
+            important_only=bool(args.get("important_only", False)),
         )
     raise ValidationError(f"Unknown tool: {name}")
 

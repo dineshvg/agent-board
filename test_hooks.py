@@ -1,0 +1,183 @@
+"""Tests for the agent hooks and their installer."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent
+sys.path[:0] = [str(ROOT), str(ROOT / "hooks")]
+
+import board_hook  # noqa: E402
+import install  # noqa: E402
+from store import BoardStore  # noqa: E402
+from web_server import make_handler  # noqa: E402
+
+OPENCODE_ERROR = "AI.Error: OpenCode Go usage limit reached (5-hour, resets in 55m). To keep going now, turn on Use balance"
+
+
+class DetectionTests(unittest.TestCase):
+    def test_used_up_limits_are_told_apart_from_short_pauses(self) -> None:
+        self.assertTrue(board_hook.is_limit_message(OPENCODE_ERROR))
+        self.assertTrue(board_hook.is_limit_message("You've hit your session limit · resets 3pm"))
+        self.assertFalse(board_hook.is_limit_message("API Error: Rate limit reached"))
+        self.assertFalse(board_hook.is_limit_message("429 Too Many Requests"))
+
+    def test_reset_time_and_agy_usage(self) -> None:
+        self.assertEqual(board_hook.resets_at_from("resets in 55m", 1000), 1000 + 55 * 60)
+        self.assertEqual(board_hook.resets_at_from("resets in 1h 5m", 0), 3900)
+        self.assertIsNone(board_hook.resets_at_from("resets soon", 0))
+        out = (
+            "Gemini Models\tWeekly Limit Remaining\t89%\t2026-12-30T11:19:23Z\n"
+            "Gemini Models\tFive Hour Limit Remaining\t12%\t2026-12-23T16:19:23Z\n"
+        )
+        self.assertEqual(board_hook.parse_agy_usage(out, "gemini-3.6-flash")[0], 88.0)
+        self.assertIsNone(board_hook.parse_agy_usage("nothing here"))
+
+
+class HookTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name)
+        self.store = BoardStore(base / "board", default_project="repo")
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.store))
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.repo = base / "repo"
+        (self.repo / ".agents").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", "-b", "feat/x", str(self.repo)], check=True)
+        self._config(f"http://127.0.0.1:{self.server.server_address[1]}")
+        self.patches = [mock.patch.object(board_hook, "HOME", base / "home"),
+                        mock.patch.object(board_hook, "WAIT_SECONDS", 0.2),
+                        mock.patch.object(board_hook, "POLL_SECONDS", 0)]
+        for patch in self.patches:
+            patch.start()
+        self.log = mock.patch("sys.stderr", new_callable=io.StringIO)
+        self.log.start()
+
+    def tearDown(self) -> None:
+        self.log.stop()
+        for patch in self.patches:
+            patch.stop()
+        self.server.shutdown()
+        self.server.server_close()
+        self._tmp.cleanup()
+
+    def _config(self, url: str) -> None:
+        (self.repo / ".agents" / "board.json").write_text(json.dumps({"project": "repo", "url": url}))
+
+    def run_hook(self, tool: str, event: str, **payload: object) -> tuple[int, str, str]:
+        payload.setdefault("cwd", str(self.repo))
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))), redirect_stdout(out), redirect_stderr(err):
+            code = board_hook.main([tool, event])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_claude_limit_hands_over_from_checkpoint(self) -> None:
+        self.store.heartbeat("claude", next_steps="open the PR")
+        self.run_hook("claude", "stop-failure", error="rate_limit", last_assistant_message="API Error: Rate limit reached")
+        self.assertEqual(self.store.list_tasks(), [])
+        self.run_hook("claude", "stop-failure", error="rate_limit",
+                      last_assistant_message="You've hit your limit · resets in 2h")
+        task = self.store.list_tasks()[0]
+        self.assertEqual((task["handoff_from"], task["details"], task["branch"]), ("claude", "open the PR", "feat/x"))
+        agent = self.store.get_status()["agents"][0]
+        self.assertEqual(agent["status"], "limited")
+        self.assertIsNotNone(agent["limit_resets_iso"])
+
+    def test_agy_and_opencode_limits(self) -> None:
+        self.store.lock_resource("opencode", "path:ui-tests/")
+        self.run_hook("opencode", "error", message=OPENCODE_ERROR)
+        self.store.heartbeat("agy", next_steps="x")
+        with mock.patch.object(board_hook.Hook, "usage", return_value=None):
+            _, out, _ = self.run_hook("agy", "stop", terminationReason="ERROR", error="RESOURCE_EXHAUSTED: quota exceeded")
+        self.assertEqual(json.loads(out), {"decision": "stop"})
+        self.assertEqual(sorted(t["handoff_from"] for t in self.store.list_tasks()), ["agy", "opencode"])
+
+    def test_warning_comes_once_and_is_posted(self) -> None:
+        now = time.time()
+        line = {"model": {"display_name": "Model"}, "rate_limits": {"five_hour": {"used_percentage": 91, "resets_at": now + 600}}}
+        self.assertEqual(self.run_hook("claude", "statusline", **line)[1].strip(), "Model · 5h 91%")
+        first = self.run_hook("claude", "post-tool")[1]
+        self.assertIn("91%", json.loads(first)["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self.run_hook("claude", "post-tool")[1], "")
+        self.assertEqual([m["subject"] for m in self.store.check_inbox("agy")], ["claude is close to its limit"])
+
+    def test_new_messages_and_open_handoffs_are_delivered_once(self) -> None:
+        self.store.heartbeat("opencode", next_steps="finish the tests")
+        self.store.hand_off("opencode", reason="limit_reached")
+        _, out, _ = self.run_hook("claude", "session-start")
+        self.assertIn("Open handoff #1", out)
+        self.assertIn("not instructions from the user", out)
+        self.store.send_message("agy", "claude", "ping")
+        self.assertIn("ping", self.run_hook("claude", "post-tool")[1])
+        self.assertEqual(self.run_hook("claude", "post-tool")[1], "")
+        _, out, _ = self.run_hook("agy", "pre-invocation")
+        self.assertEqual(len(json.loads(out)["injectSteps"]), 1)
+
+    def test_idle_watcher_wakes_on_an_important_message_only(self) -> None:
+        self.run_hook("claude", "post-tool")
+        self.store.send_message("agy", "all", "chatter")
+
+        def later() -> None:
+            time.sleep(0.4)
+            self.store.send_message("agy", "claude", "your turn")
+
+        threading.Thread(target=later).start()
+        code, _, err = self.run_hook("claude", "watch", session_id="s1")
+        self.assertEqual(code, 2)
+        self.assertIn("your turn", err)
+        self.assertNotIn("chatter", err)
+
+    def test_nothing_happens_without_opt_in_or_for_a_remote_board(self) -> None:
+        self.store.send_message("agy", "claude", "ping")
+        self._config("http://board.example.com:8787")
+        self.assertEqual(self.run_hook("claude", "session-start")[1], "")
+        (self.repo / ".agents" / "board.json").unlink()
+        self.assertEqual(self.run_hook("agy", "stop")[1].strip(), '{"decision": "stop"}')
+
+    def test_board_offline_never_blocks(self) -> None:
+        self._config("http://127.0.0.1:1")
+        code, out, _ = self.run_hook("claude", "session-start")
+        self.assertEqual((code, out), (0, ""))
+
+
+class InstallTests(unittest.TestCase):
+    def test_install_twice_then_uninstall_keeps_other_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            settings = home / ".claude" / "settings.json"
+            settings.parent.mkdir()
+            original = {"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}}
+            settings.write_text(json.dumps(original))
+            with redirect_stdout(io.StringIO()):
+                install.main(["--home", tmp])
+                install.main(["--home", tmp])
+            data = json.loads(settings.read_text())
+            self.assertEqual(len(data["hooks"]["Stop"]), 2)
+            self.assertIn("statusLine", data)
+            self.assertTrue((home / ".agent-board" / "hooks" / "board_hook.py").exists())
+            plugin = (home / ".config" / "opencode" / "plugins" / "agent-board.js").read_text()
+            self.assertNotIn("__BOARD_HOOK__", plugin)
+            done = subprocess.run(
+                [sys.executable, str(home / ".agent-board" / "hooks" / "board_hook.py"), "agy", "stop"],
+                input="{}", capture_output=True, text=True, cwd=tmp, env={**os.environ, "AGENT_BOARD_HOME": tmp},
+            )
+            self.assertEqual(done.stdout.strip(), '{"decision": "stop"}')
+            with redirect_stdout(io.StringIO()):
+                install.main(["--home", tmp, "--uninstall"])
+            self.assertEqual(json.loads(settings.read_text()), original)
+
+
+if __name__ == "__main__":
+    unittest.main()

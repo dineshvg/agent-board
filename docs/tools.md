@@ -1,6 +1,6 @@
 # Tools
 
-The 13 MCP tools defined in `mcp_core.TOOLS`, with the matching `board.py` command.
+The 14 MCP tools defined in `mcp_core.TOOLS`, with the matching `board.py` command.
 
 ## Common rules
 
@@ -35,6 +35,7 @@ The write endpoints of the REST API check their fields the same way and answer 4
 | [`lock_resource`](#lock_resource) | `lock` |
 | [`release_resource`](#release_resource) | `unlock` |
 | [`create_task`](#create_task) | `task add` |
+| [`hand_off`](#hand_off) | `handoff` |
 | [`claim_task`](#claim_task) | `task claim` |
 | [`update_task`](#update_task) | `task update` |
 | [`list_tasks`](#list_tasks) | `task list` |
@@ -42,6 +43,8 @@ The write endpoints of the REST API check their fields the same way and answer 4
 | [`check_inbox`](#check_inbox) | `inbox` |
 | [`ack_messages`](#ack_messages) | `ack` |
 | [`wait_for_message`](#wait_for_message) | `wait` |
+
+With `AGENT_BOARD_URL` set, `board.py` uses that server instead of a local database.
 
 `./board.py log` shows recent events from `events.jsonl` (`--limit`, default 30). It has no MCP tool.
 
@@ -74,10 +77,13 @@ Registers or updates an agent.
 | Argument | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `agent` | yes | | |
-| `status` | no | `active` | `active`, `waiting` or `idle`. Leaving it out sets `active`. |
+| `status` | no | `active` | `active`, `waiting`, `idle` or `limited`. Leaving it out sets `active`. |
 | `branch` | no | keeps previous | |
 | `worktree` | no | keeps previous | |
 | `summary` | no | keeps previous | |
+| `next_steps` | no | keeps previous | Checkpoint used if the agent stops suddenly. Empty clears it. |
+| `limit_used_percent` | no | keeps previous | Cleared when a `limited` agent is active again. |
+| `limit_resets_at` | no | keeps previous | Unix time. Cleared likewise. |
 | `project` | no | server default | |
 
 Errors: `status` not in the list.
@@ -139,6 +145,29 @@ Errors: blank title.
 
 ```bash
 ./board.py -p my-repo task add --from claude --to agy "Smoke-test release APK" --details "Check R8" --files app/build.gradle.kts
+```
+
+## hand_off
+
+Offers an agent's unfinished work to the others. See [handoffs](handoffs.md).
+
+| Argument | Required | Default | Notes |
+| --- | --- | --- | --- |
+| `agent` | yes | | |
+| `next_steps` | no | the checkpoint | What is done, left and to check. |
+| `title` | no | from agent and branch | |
+| `branch`, `worktree` | no | from the last heartbeat | |
+| `files` | no | `[]` | |
+| `assigned_to` | no | none | The message goes to this agent instead of `all`. |
+| `reason` | no | `manual` | `manual`, `limit_soon` or `limit_reached`. The last two show the agent as `limited`; `manual` as `idle`. |
+| `resets_at` | no | | Unix time when the limit resets. |
+| `only_if_uncovered` | no | `false` | Don't open another if a recently claimed handoff covers the work and the agent holds no locks. |
+| `project` | no | server default | |
+
+Returns the task with `created`. Claiming a handoff also returns `moved_locks` and `skipped_locks`.
+
+```bash
+./board.py -p my-repo handoff --agent claude --next "Open the PR"
 ```
 
 ## claim_task
@@ -228,6 +257,8 @@ Returns messages addressed to the agent or to `all`, except its own, oldest firs
 | `unread_only` | no | `true` | |
 | `limit` | no | `50` | Kept within 1 to 200. Because the order is oldest first, the newest messages are cut off. |
 | `mark_read` | no | `false` | Marks the returned messages as read for this agent. |
+| `since_id` | no | none | Only messages newer than this id. |
+| `important_only` | no | `false` | Only direct messages, messages from `human`, handoffs and alerts. |
 | `project` | no | server default | `all` allowed. |
 
 The CLI flag `--all` means `unread_only: false`.
@@ -262,6 +293,8 @@ Blocks until the agent has an unread message, then returns up to 50. Returns `[]
 | `agent` | yes | | |
 | `timeout_seconds` | no | `30` | Kept within 0.1 to 300. |
 | `mark_read` | no | `false` | |
+| `since_id` | no | none | Only messages newer than this id. |
+| `important_only` | no | `false` | Only direct messages, messages from `human`, handoffs and alerts. |
 | `project` | no | server default | `all` allowed. |
 
 Unread messages that already exist are returned at once. The stdio server and forwarder handle one request at a time, so later requests wait until this one returns. Your MCP client's own timeout may be shorter than `timeout_seconds`.

@@ -18,13 +18,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-VALID_AGENT_STATUSES = ("active", "waiting", "idle")
+VALID_AGENT_STATUSES = ("active", "waiting", "idle", "limited")
 VALID_TASK_STATUSES = ("open", "claimed", "blocked", "done", "cancelled")
 VALID_MESSAGE_KINDS = ("note", "question", "handoff", "ack", "alert")
 
 DEFAULT_LOCK_TTL_MINUTES = 120
 DEFAULT_STALE_MINUTES = 15
 MAX_WAIT_SECONDS = 300
+VALID_HANDOFF_REASONS = ("limit_soon", "limit_reached", "manual")
+# An automatic handoff is not repeated while one claimed within this window covers it.
+HANDOFF_WINDOW_SECONDS = 5 * 60 * 60
+NO_CHECKPOINT = "No checkpoint saved. Check the branch, git status and the board messages."
 
 _NAME_RE = re.compile(r"^[a-zA-Z0-9._:/@+-]{1,120}$")
 
@@ -228,6 +232,7 @@ class BoardStore:
             )
             # Migrate pre-project-scoping databases safely and idempotently.
             self._migrate_project_columns(conn)
+            self._add_handoff_columns(conn)
             conn.executescript(
                 """
                 CREATE INDEX IF NOT EXISTS idx_messages_project_recipient
@@ -342,6 +347,23 @@ class BoardStore:
         if "project" not in self._columns(conn, "mcp_calls"):
             conn.execute(f"ALTER TABLE mcp_calls ADD COLUMN project TEXT NOT NULL DEFAULT '{dp}'")
 
+    def _add_handoff_columns(self, conn: sqlite3.Connection) -> None:
+        added = {
+            "agents": {"next_steps": "TEXT", "limit_used_percent": "REAL", "limit_resets_at": "REAL"},
+            "tasks": {
+                "kind": "TEXT NOT NULL DEFAULT 'task'",
+                "handoff_from": "TEXT",
+                "branch": "TEXT",
+                "worktree": "TEXT",
+                "locks_json": "TEXT NOT NULL DEFAULT '[]'",
+            },
+        }
+        for table, columns in added.items():
+            have = self._columns(conn, table)
+            for name, ddl in columns.items():
+                if name not in have:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+
     def _append_event(self, event_type: str, actor: str, project: str, data: dict[str, Any]) -> None:
         record = {
             "ts": _utc_now_iso(),
@@ -387,6 +409,8 @@ class BoardStore:
                 INSERT INTO agents (project, name, status, updated_at, updated_iso)
                 VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(project, name) DO UPDATE SET
+                    limit_used_percent = CASE WHEN agents.status = 'limited' THEN NULL ELSE agents.limit_used_percent END,
+                    limit_resets_at = CASE WHEN agents.status = 'limited' THEN NULL ELSE agents.limit_resets_at END,
                     status = excluded.status,
                     updated_at = excluded.updated_at,
                     updated_iso = excluded.updated_iso
@@ -442,6 +466,9 @@ class BoardStore:
         worktree: str | None = None,
         summary: str | None = None,
         project: str | None = None,
+        next_steps: str | None = None,
+        limit_used_percent: float | None = None,
+        limit_resets_at: float | None = None,
     ) -> dict[str, Any]:
         proj = self._resolve_project(project)
         agent = _validate_identifier(agent, "agent")
@@ -457,11 +484,20 @@ class BoardStore:
             final_branch = branch if branch is not None else (existing["branch"] if existing else None)
             final_worktree = worktree if worktree is not None else (existing["worktree"] if existing else None)
             final_summary = summary if summary is not None else (existing["summary"] if existing else None)
+            final_next = next_steps if next_steps is not None else (existing["next_steps"] if existing else None)
+            was_limited = bool(existing) and existing["status"] == "limited" and status != "limited"
+            keep = existing if existing and not was_limited else None
+            final_used = limit_used_percent if limit_used_percent is not None else (keep["limit_used_percent"] if keep else None)
+            final_resets = limit_resets_at if limit_resets_at is not None else (keep["limit_resets_at"] if keep else None)
             conn.execute(
                 """
-                INSERT INTO agents (project, name, status, branch, worktree, summary, updated_at, updated_iso)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO agents (project, name, status, branch, worktree, summary, updated_at, updated_iso,
+                                    next_steps, limit_used_percent, limit_resets_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(project, name) DO UPDATE SET
+                    next_steps = excluded.next_steps,
+                    limit_used_percent = excluded.limit_used_percent,
+                    limit_resets_at = excluded.limit_resets_at,
                     status = excluded.status,
                     branch = excluded.branch,
                     worktree = excluded.worktree,
@@ -469,7 +505,8 @@ class BoardStore:
                     updated_at = excluded.updated_at,
                     updated_iso = excluded.updated_iso
                 """,
-                (proj, agent, status, final_branch, final_worktree, final_summary, now, iso),
+                (proj, agent, status, final_branch, final_worktree, final_summary, now, iso,
+                 final_next, final_used, final_resets),
             )
             row = dict(
                 conn.execute("SELECT * FROM agents WHERE project = ? AND name = ?", (proj, agent)).fetchone()
@@ -622,6 +659,153 @@ class BoardStore:
         )
         return task
 
+    def hand_off(
+        self,
+        agent: str,
+        next_steps: str | None = None,
+        title: str | None = None,
+        branch: str | None = None,
+        worktree: str | None = None,
+        files: list[str] | None = None,
+        assigned_to: str | None = None,
+        reason: str = "manual",
+        resets_at: float | None = None,
+        only_if_uncovered: bool = False,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """Offer this agent's unfinished work to the others.
+
+        Repeating the call updates the open handoff. With only_if_uncovered (used by the
+        limit hooks) nothing new is opened when a recently claimed handoff already covers
+        the work and the agent holds no locks.
+        """
+        proj = self._resolve_project(project)
+        agent = _validate_identifier(agent, "agent")
+        if reason not in VALID_HANDOFF_REASONS:
+            raise ValidationError(f"reason must be one of: {', '.join(VALID_HANDOFF_REASONS)}")
+        assigned_to = _validate_identifier(assigned_to, "assigned_to") if (assigned_to or "").strip() else None
+        files_list = [f.strip() for f in (files or []) if f.strip()]
+        now = time.time()
+        iso = _utc_now_iso(now)
+        msg_id: int | None = None
+
+        with self._write_tx() as conn:
+            expired = self._reap_expired_locks(conn, now)
+            self._touch_agent(conn, proj, agent, now)
+            me = conn.execute("SELECT * FROM agents WHERE project = ? AND name = ?", (proj, agent)).fetchone()
+            details = (next_steps or "").strip() or (me["next_steps"] or "").strip()
+            branch = branch or me["branch"]
+            worktree = worktree or me["worktree"]
+            # Shared devices are locked under "global", so those move with the work too.
+            locks = [
+                {"project": r["project"], "resource": r["resource"]}
+                for r in conn.execute(
+                    "SELECT project, resource FROM locks WHERE owner = ? AND project IN (?, 'global') "
+                    "ORDER BY project, resource",
+                    (agent, proj),
+                )
+            ]
+            current = conn.execute(
+                "SELECT * FROM tasks WHERE project = ? AND kind = 'handoff' AND handoff_from = ? "
+                "AND status IN ('open', 'claimed') ORDER BY status = 'open' DESC, id DESC LIMIT 1",
+                (proj, agent),
+            ).fetchone()
+            covered = (
+                only_if_uncovered
+                and current is not None
+                and current["status"] == "claimed"
+                and now - current["updated_at"] < HANDOFF_WINDOW_SECONDS
+                and not locks
+            )
+            created = False
+            if covered:
+                task_id = current["id"]
+            elif current is not None and current["status"] == "open":
+                task_id = current["id"]
+                conn.execute(
+                    """
+                    UPDATE tasks SET title = ?, details = ?, files_json = ?, assigned_to = ?,
+                        branch = ?, worktree = ?, locks_json = ?, updated_at = ?, updated_iso = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        (title or "").strip() or current["title"],
+                        details if details else current["details"],
+                        json.dumps(files_list) if files_list else current["files_json"],
+                        assigned_to or current["assigned_to"],
+                        branch or current["branch"],
+                        worktree or current["worktree"],
+                        json.dumps(locks),
+                        now,
+                        iso,
+                        task_id,
+                    ),
+                )
+            else:
+                created = True
+                heading = (title or "").strip() or f"Continue {agent}'s work" + (f" on {branch}" if branch else "")
+                task_id = conn.execute(
+                    """
+                    INSERT INTO tasks (
+                        project, title, details, files_json, created_by, assigned_to, status,
+                        created_at, created_iso, updated_at, updated_iso,
+                        kind, handoff_from, branch, worktree, locks_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, 'handoff', ?, ?, ?, ?)
+                    """,
+                    (
+                        proj, heading, details or NO_CHECKPOINT, json.dumps(files_list), agent, assigned_to,
+                        now, iso, now, iso, agent, branch, worktree, json.dumps(locks),
+                    ),
+                ).lastrowid
+            # Work this agent had taken over is now part of its own handoff.
+            if not covered:
+                conn.execute(
+                    "UPDATE tasks SET status = 'done', result = ?, updated_at = ?, updated_iso = ? "
+                    "WHERE project = ? AND kind = 'handoff' AND claimed_by = ? AND status = 'claimed' AND id != ?",
+                    (f"Handed on as #{task_id}", now, iso, proj, agent, task_id),
+                )
+            if reason != "manual":
+                conn.execute(
+                    "UPDATE agents SET status = 'limited', limit_resets_at = COALESCE(?, limit_resets_at) "
+                    "WHERE project = ? AND name = ?",
+                    (resets_at, proj, agent),
+                )
+            else:
+                conn.execute("UPDATE agents SET status = 'idle' WHERE project = ? AND name = ?", (proj, agent))
+            task = self._format_task(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+            if created:
+                why = {
+                    "limit_soon": "is close to its usage limit",
+                    "limit_reached": "reached its usage limit",
+                    "manual": "is handing over its work",
+                }[reason]
+                lines = [f"{agent} {why}. Take over with claim_task {task_id} before touching anything."]
+                if branch:
+                    lines.append(f"Branch: {branch}")
+                if worktree:
+                    lines.append(f"Worktree: {worktree}")
+                if locks:
+                    lines.append("Locks that move to you: " + ", ".join(lk["resource"] for lk in locks))
+                lines.append(f"Next steps: {task['details']}")
+                msg_id = conn.execute(
+                    """
+                    INSERT INTO messages (project, sender, recipient, kind, subject, body, created_at, created_iso)
+                    VALUES (?, ?, ?, 'handoff', ?, ?, ?, ?)
+                    """,
+                    (proj, agent, assigned_to or "all", f"Handoff #{task_id}: {task['title']}", "\n".join(lines), now, iso),
+                ).lastrowid
+
+        for item in expired:
+            self._append_event("lock.expired", "system", item["project"], item)
+        self._append_event(
+            "task.handoff",
+            agent,
+            proj,
+            {"id": task["id"], "reason": reason, "created": created, "message_id": msg_id},
+        )
+        return task | {"created": created}
+
     def claim_task(self, agent: str, task_id: int, project: str | None = None) -> dict[str, Any]:
         agent = _validate_identifier(agent, "agent")
         now = time.time()
@@ -648,9 +832,50 @@ class BoardStore:
             )
             self._touch_agent(conn, proj, agent, now, status="active")
             task = self._format_task(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+            if row["kind"] == "handoff":
+                task |= self._take_over(conn, task, agent, now)
 
         self._append_event("task.claim", agent, proj, {"id": task_id, "title": task["title"]})
         return task
+
+    def _take_over(
+        self, conn: sqlite3.Connection, task: dict[str, Any], agent: str, now: float
+    ) -> dict[str, Any]:
+        """Move the handed-off locks to the claimer and tell the previous agent."""
+        previous = task["handoff_from"]
+        iso = _utc_now_iso(now)
+        expires_at = now + DEFAULT_LOCK_TTL_MINUTES * 60
+        moved: list[str] = []
+        skipped: list[str] = []
+        for lock in task["locks"]:
+            current = conn.execute(
+                "SELECT owner FROM locks WHERE project = ? AND resource = ? AND expires_at > ?",
+                (lock["project"], lock["resource"], now),
+            ).fetchone()
+            if current and current["owner"] not in (previous, agent):
+                skipped.append(f"{lock['resource']} (held by {current['owner']})")
+                continue
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO locks
+                    (project, resource, owner, reason, created_at, created_iso, expires_at, expires_iso)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (lock["project"], lock["resource"], agent, f"Taken over from {previous} (handoff #{task['id']})",
+                 now, iso, expires_at, _utc_now_iso(expires_at)),
+            )
+            moved.append(lock["resource"])
+        if previous and previous != agent:
+            conn.execute(
+                """
+                INSERT INTO messages (project, sender, recipient, kind, subject, body, created_at, created_iso)
+                VALUES (?, ?, ?, 'ack', ?, ?, ?, ?)
+                """,
+                (task["project"], agent, previous, f"{agent} took over handoff #{task['id']}",
+                 f"{agent} is continuing '{task['title']}'. Don't keep working on it; "
+                 "read the board before you do anything else.", now, iso),
+            )
+        return {"moved_locks": moved, "skipped_locks": skipped}
 
     def update_task(
         self,
@@ -772,6 +997,8 @@ class BoardStore:
         limit: int = 50,
         mark_read: bool = False,
         project: str | None = None,
+        since_id: int | None = None,
+        important_only: bool = False,
     ) -> list[dict[str, Any]]:
         proj = self._resolve_project(project, allow_all=True)
         agent = _validate_identifier(agent, "agent")
@@ -783,6 +1010,13 @@ class BoardStore:
             params.append(proj)
         if unread_only:
             clauses.append("r.message_id IS NULL")
+        if since_id is not None:
+            clauses.append("m.id > ?")
+            params.append(since_id)
+        if important_only:
+            # Worth interrupting an agent for: meant for it, from the user, or urgent.
+            clauses.append("(m.recipient = ? OR m.sender = 'human' OR m.kind IN ('handoff', 'alert'))")
+            params.append(agent)
         params.append(limit)
         sql = f"""
             SELECT m.*,
@@ -849,6 +1083,8 @@ class BoardStore:
         poll_interval: float = 0.5,
         mark_read: bool = False,
         project: str | None = None,
+        since_id: int | None = None,
+        important_only: bool = False,
     ) -> list[dict[str, Any]]:
         proj = self._resolve_project(project, allow_all=True)
         agent = _validate_identifier(agent, "agent")
@@ -856,7 +1092,14 @@ class BoardStore:
         poll_interval = max(0.1, min(float(poll_interval), 5.0))
         deadline = time.monotonic() + timeout_seconds
         while True:
-            msgs = self.check_inbox(agent, unread_only=True, mark_read=mark_read, project=proj)
+            msgs = self.check_inbox(
+                agent,
+                unread_only=True,
+                mark_read=mark_read,
+                project=proj,
+                since_id=since_id,
+                important_only=important_only,
+            )
             if msgs:
                 return msgs
             remaining = deadline - time.monotonic()
@@ -920,6 +1163,9 @@ class BoardStore:
                         "branch": r["branch"],
                         "worktree": r["worktree"],
                         "summary": r["summary"],
+                        "next_steps": r["next_steps"],
+                        "limit_used_percent": r["limit_used_percent"],
+                        "limit_resets_iso": _utc_now_iso(r["limit_resets_at"]) if r["limit_resets_at"] else None,
                         "updated_iso": r["updated_iso"],
                         "age_minutes": age_min,
                         "stale": (now - r["updated_at"]) > stale_seconds,
@@ -940,6 +1186,7 @@ class BoardStore:
                 for r in lock_rows
             ]
             tasks = [self._format_task(r) for r in task_rows]
+            last_message_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0]
 
         for item in expired:
             self._append_event("lock.expired", "system", item["project"], item)
@@ -952,6 +1199,7 @@ class BoardStore:
             "agents": agents,
             "locks": locks,
             "tasks": tasks,
+            "last_message_id": last_message_id,
         }
 
     def read_events(self, limit: int = 30, project: str | None = None) -> list[dict[str, Any]]:
@@ -1180,4 +1428,9 @@ class BoardStore:
             "result": row["result"],
             "created_iso": row["created_iso"],
             "updated_iso": row["updated_iso"],
+            "kind": row["kind"],
+            "handoff_from": row["handoff_from"],
+            "branch": row["branch"],
+            "worktree": row["worktree"],
+            "locks": json.loads(row["locks_json"] or "[]"),
         }
