@@ -1,5 +1,8 @@
 FROM python:3.13-slim
 
+LABEL org.opencontainers.image.source="https://github.com/dineshvg/agent-board" \
+      org.opencontainers.image.licenses="MIT"
+
 WORKDIR /app
 
 # Create unprivileged user and persistent data dir
@@ -7,7 +10,7 @@ RUN useradd --create-home --uid 10001 board \
     && mkdir -p /data \
     && chown -R board:board /data /app
 
-COPY --chown=board:board store.py mcp_core.py mcp_server.py web_server.py board.py ./
+COPY --chown=board:board store.py mcp_core.py mcp_server.py web_server.py board.py LICENSE ./
 RUN chmod 755 board.py mcp_server.py web_server.py
 
 ENV AGENT_BOARD_DIR=/data \
