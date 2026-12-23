@@ -17,3 +17,4 @@ jobs:
         with:
           python-version: "3.13"
       - run: python3 test_board.py -v
+      - run: python3 test_hooks.py -v

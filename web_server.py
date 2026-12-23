@@ -44,6 +44,7 @@ _POST_ROUTES = {
     "/api/locks": ("lock_resource", HTTPStatus.OK),
     "/api/locks/release": ("release_resource", HTTPStatus.OK),
     "/api/tasks": ("create_task", HTTPStatus.CREATED),
+    "/api/handoffs": ("hand_off", HTTPStatus.CREATED),
     "/api/messages": ("send_message", HTTPStatus.CREATED),
     "/api/messages/ack": ("ack_messages", HTTPStatus.OK),
 }
@@ -1204,6 +1205,25 @@ DASHBOARD_HTML = r"""<!doctype html>
       root.appendChild(buildTable(headers, rows, emptyText));
     }
 
+    function shortTime(iso) {
+      return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    }
+
+    // "limited until 17:19" says more than "limited", and stays true when the heartbeat goes stale.
+    function agentState(a) {
+      if (a.status === "limited") {
+        return a.limit_resets_iso ? `limited until ${shortTime(a.limit_resets_iso)}` : "limited";
+      }
+      const used = a.limit_used_percent >= 70 ? ` · ${Math.round(a.limit_used_percent)}% of limit` : "";
+      return (a.stale ? `${a.status} (stale)` : a.status) + used;
+    }
+
+    function agentStateClass(a) {
+      if (a.status === "limited") return "err";
+      if (a.stale || a.limit_used_percent >= 85) return "warn";
+      return a.status === "active" ? "ok" : "";
+    }
+
     function renderAgents(agents, targetId, compact = false) {
       const f = filterEl.value;
       const showProj = currentProject === "all";
@@ -1212,11 +1232,11 @@ DASHBOARD_HTML = r"""<!doctype html>
       );
       if (compact) {
         const rows = list.map(a => {
-          const dotCls = a.stale ? "warn" : (a.status === "active" ? "ok" : "");
+          const dotCls = agentStateClass(a);
           return el("tr", {},
             el("td", {}, el("span", { class: "pill" }, el("span", { class: `dot ${dotCls}` }), a.name),
               showProj ? el("span", { class: "pill primary", style: "margin-left:6px;", text: a.project }) : null),
-            el("td", { class: "muted", text: a.stale ? `${a.status} (stale)` : a.status }),
+            el("td", { class: "muted", text: agentState(a) }),
             el("td", { class: "mono truncate", text: a.branch || "—" }),
             el("td", { class: "mono muted", text: `${a.age_minutes}m ago` }),
           );
@@ -1225,14 +1245,14 @@ DASHBOARD_HTML = r"""<!doctype html>
         return;
       }
       const rows = list.map(a => {
-        const pillCls = a.stale ? "warn" : (a.status === "active" ? "ok" : "");
         return el("tr", {},
           el("td", {}, el("strong", { text: a.name })),
           el("td", {}, el("span", { class: "pill primary", text: a.project })),
-          el("td", {}, el("span", { class: `pill ${pillCls}`, text: a.stale ? `${a.status} (stale)` : a.status })),
+          el("td", {}, el("span", { class: `pill ${agentStateClass(a)}`, text: agentState(a) })),
           el("td", { class: "mono", text: a.branch || "—" }),
           el("td", { class: "mono muted truncate", title: a.worktree || "", text: a.worktree || "—" }),
-          el("td", { text: a.summary || "—" }),
+          el("td", {}, a.summary || "—",
+            a.next_steps ? el("div", { class: "muted", text: `Next: ${a.next_steps}` }) : null),
           el("td", {}, a.unread_messages > 0
             ? el("span", { class: "pill err", text: `${a.unread_messages} unread` })
             : el("span", { class: "muted", text: "0" })),
@@ -1382,7 +1402,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       const f = filterEl.value;
       const list = tasks.filter(t =>
         (f === "all" || t.claimed_by === f || t.assigned_to === f || t.created_by === f)
-        && matchesSearch(t.id, t.title, t.details, t.status, t.claimed_by, t.assigned_to, t.files.join(" "))
+        && matchesSearch(t.id, t.title, t.details, t.status, t.kind, t.branch, t.claimed_by, t.assigned_to, t.files.join(" "))
       );
       const rows = list.map(t => {
         const cls = t.status === "done" ? "ok" : (t.status === "blocked" ? "err" : (t.status === "claimed" ? "warn" : ""));
@@ -1424,7 +1444,11 @@ DASHBOARD_HTML = r"""<!doctype html>
           el("td", { class: "mono muted", text: `#${t.id}` }),
           el("td", {},
             currentProject === "all" ? el("span", { class: "pill primary", style: "margin-right:6px;", text: t.project }) : null,
+            t.kind === "handoff" ? el("span", { class: "pill warn", style: "margin-right:6px;", text: `handoff from ${t.handoff_from}` }) : null,
             el("strong", { text: t.title }),
+            t.branch ? el("div", { class: "mono muted", text: `Branch: ${t.branch}` }) : null,
+            t.worktree ? el("div", { class: "mono muted", text: `Folder: ${t.worktree}` }) : null,
+            t.locks.length ? el("div", { class: "mono muted", text: `Locks: ${t.locks.map(l => l.resource).join(", ")}` }) : null,
             t.details ? el("div", { class: "muted", text: t.details }) : null,
             t.files.length ? el("div", { class: "mono muted", text: t.files.join(", ") }) : null),
           el("td", {}, el("span", { class: `pill ${cls}`, text: t.status })),
