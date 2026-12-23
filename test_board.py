@@ -468,6 +468,17 @@ class InputHandlingTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 400)
         self.assertEqual(self.store.get_status()["locks"][0]["owner"], "a")
 
+    def test_forwarder_replies_with_errors(self) -> None:
+        out = self._stdio(
+            [
+                '{"jsonrpc": "2.0", "method": "notifications/initialized"}',
+                '{"jsonrpc": "2.0", "id": 7, "method": "ping"}',
+                "not json",
+            ],
+            AGENT_BOARD_URL="http://127.0.0.1:1",
+        )
+        self.assertEqual([(m["id"], m["error"]["code"]) for m in out], [(7, -32000), (None, -32700)])
+
 
 
 if __name__ == "__main__":

@@ -71,7 +71,7 @@ curl -s http://127.0.0.1:8787/mcp \
 
 It has two modes:
 
-- **Forwarding** (`AGENT_BOARD_URL` set): each line is sent to `<AGENT_BOARD_URL>/mcp`. The server owns the database. If the request fails, the forwarder writes the error to stderr and sends the client no reply.
+- **Forwarding** (`AGENT_BOARD_URL` set): each line is sent to `<AGENT_BOARD_URL>/mcp`. The server owns the database. If a request fails, the forwarder writes the error to stderr and answers with JSON-RPC error `-32000`. A line that is not JSON is answered with `-32700`. Notifications get no reply.
 - **Direct** (`AGENT_BOARD_URL` unset): it opens `board.db` in `AGENT_BOARD_DIR` itself. No server is needed.
 
 ### Which database you are using
