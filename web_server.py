@@ -20,9 +20,14 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from mcp_core import SERVER_INFO, SUPPORTED_PROTOCOLS, TOOLS, handle_jsonrpc  # noqa: E402
+from mcp_core import (  # noqa: E402
+    SERVER_INFO,
+    SUPPORTED_PROTOCOLS,
+    TOOLS,
+    call_tool,
+    handle_jsonrpc,
+)
 from store import (  # noqa: E402
-    DEFAULT_LOCK_TTL_MINUTES,
     DEFAULT_STALE_MINUTES,
     ConflictError,
     BoardStore,
@@ -33,6 +38,15 @@ from store import (  # noqa: E402
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _TASK_ACTION_RE = re.compile(r"^/api/tasks/(\d+)/(claim|update)$")
+# POST path -> (MCP tool, success status)
+_POST_ROUTES = {
+    "/api/heartbeat": ("heartbeat", HTTPStatus.OK),
+    "/api/locks": ("lock_resource", HTTPStatus.OK),
+    "/api/locks/release": ("release_resource", HTTPStatus.OK),
+    "/api/tasks": ("create_task", HTTPStatus.CREATED),
+    "/api/messages": ("send_message", HTTPStatus.CREATED),
+    "/api/messages/ack": ("ack_messages", HTTPStatus.OK),
+}
 
 DASHBOARD_HTML = r"""<!doctype html>
 <html lang="en" data-theme="light">
@@ -1832,91 +1846,15 @@ def make_handler(store: BoardStore):
                 if not isinstance(data, dict):
                     raise ValidationError("Expected JSON object.")
 
-                proj = data.get("project")
-
-                if parsed.path == "/api/heartbeat":
-                    res = store.heartbeat(
-                        agent=str(data["agent"]),
-                        status=str(data.get("status", "active")),
-                        branch=data.get("branch"),
-                        worktree=data.get("worktree"),
-                        summary=data.get("summary"),
-                        project=proj,
-                    )
-                    self._send_json(HTTPStatus.OK, res)
-                    return
-
-                if parsed.path == "/api/locks":
-                    res = store.lock_resource(
-                        agent=str(data["agent"]),
-                        resource=str(data["resource"]),
-                        reason=str(data.get("reason", "")),
-                        ttl_minutes=int(data.get("ttl_minutes", DEFAULT_LOCK_TTL_MINUTES)),
-                        force=bool(data.get("force", False)),
-                        project=proj,
-                    )
-                    self._send_json(HTTPStatus.OK, res)
-                    return
-
-                if parsed.path == "/api/locks/release":
-                    res = store.release_resource(
-                        agent=str(data["agent"]),
-                        resource=str(data["resource"]),
-                        force=bool(data.get("force", False)),
-                        project=proj,
-                    )
-                    self._send_json(HTTPStatus.OK, res)
-                    return
-
-                if parsed.path == "/api/tasks":
-                    res = store.create_task(
-                        creator=str(data["creator"]),
-                        title=str(data["title"]),
-                        details=str(data.get("details", "")),
-                        files=list(data.get("files") or []),
-                        assigned_to=data.get("assigned_to"),
-                        project=proj,
-                    )
-                    self._send_json(HTTPStatus.CREATED, res)
-                    return
-
+                # Writes go through the MCP tools so both APIs check arguments the same way.
+                route = _POST_ROUTES.get(parsed.path)
                 m = _TASK_ACTION_RE.match(parsed.path)
                 if m:
-                    task_id = int(m.group(1))
-                    action = m.group(2)
-                    if action == "claim":
-                        res = store.claim_task(agent=str(data["agent"]), task_id=task_id, project=proj)
-                    else:
-                        res = store.update_task(
-                            agent=str(data["agent"]),
-                            task_id=task_id,
-                            status=str(data["status"]),
-                            result=data.get("result"),
-                            project=proj,
-                        )
-                    self._send_json(HTTPStatus.OK, res)
-                    return
-
-                if parsed.path == "/api/messages":
-                    res = store.send_message(
-                        sender=str(data["sender"]),
-                        recipient=str(data["recipient"]),
-                        body=str(data["body"]),
-                        subject=str(data.get("subject", "")),
-                        kind=str(data.get("kind", "note")),
-                        reply_to=int(data["reply_to"]) if data.get("reply_to") is not None else None,
-                        project=proj,
-                    )
-                    self._send_json(HTTPStatus.CREATED, res)
-                    return
-
-                if parsed.path == "/api/messages/ack":
-                    acked = store.ack_messages(
-                        agent=str(data["agent"]),
-                        message_ids=[int(x) for x in data["message_ids"]],
-                        project=proj,
-                    )
-                    self._send_json(HTTPStatus.OK, {"acked": acked})
+                    route = (f"{m.group(2)}_task", HTTPStatus.OK)
+                    data = {**data, "task_id": int(m.group(1))}
+                if route:
+                    tool, code = route
+                    self._send_json(code, call_tool(store, tool, data))
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown endpoint: {parsed.path}"})

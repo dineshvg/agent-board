@@ -33,7 +33,8 @@ def _forward_stdio_to_http(base_url: str) -> None:
         try:
             parsed = json.loads(line)
             if isinstance(parsed, dict) and parsed.get("method") == "initialize":
-                ci = (parsed.get("params") or {}).get("clientInfo") or {}
+                params = parsed.get("params")
+                ci = params.get("clientInfo") if isinstance(params, dict) else None
                 if isinstance(ci, dict) and ci.get("name"):
                     client_hint = str(ci["name"])
         except json.JSONDecodeError:

@@ -10,20 +10,18 @@ The 13 MCP tools defined in `mcp_core.TOOLS`, with the matching `board.py` comma
 
 **Results.** A successful call returns JSON as text in `result.content[0].text`, with `isError: false`.
 
-**Errors.** Most failures return `isError: true` with the text `Error: <message>`. They include:
+**Argument types** are checked against the schema. Booleans must be `true` or `false`, so the string `"false"` is an error. Integers and numbers may also be sent as text, such as `"1"`. A JSON `null` counts as not given. Arguments that a tool does not have are ignored.
 
-- A missing required argument: the message is only the argument name, for example `Error: 'agent'`.
-- A value that cannot be converted to the needed number.
+**Errors.** A failed call returns `isError: true` with the text `Error: <message>`. This includes:
+
+- A missing required argument.
+- An argument of the wrong type.
 - An invalid identifier or project name.
 - An unknown tool name.
 
-The errors listed per tool below come on top of these.
+The errors listed per tool below come on top of these. A request whose `params` is not an object gets JSON-RPC error `-32602`.
 
-**Types are not checked against the schema.** Send the documented types:
-
-- Booleans are converted by truthiness, so the string `"false"` counts as true.
-- A JSON `null` for a required string becomes the text `None`.
-- Some wrong types are not handled at all, for example a non-string `assigned_to` on `create_task`, a non-string item in `files`, or a non-string `result` on `update_task`. Over HTTP the response is status 500 with `{"error": ...}`. In direct stdio mode the server process exits.
+The write endpoints of the REST API check their fields the same way and answer 400.
 
 **CLI exit codes.** `0` on success. `2` for a board error (printed as `Error: ...`) or a usage error. Every command also takes `--json`.
 
