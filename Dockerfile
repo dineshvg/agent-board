@@ -1,12 +1,19 @@
-FROM python:3.13-slim
+FROM python:3.13-alpine
 
 LABEL org.opencontainers.image.source="https://github.com/dineshvg/agent-board" \
       org.opencontainers.image.licenses="MIT"
 
 WORKDIR /app
 
+# Take current Alpine fixes, then remove pip: the server is standard library only,
+# and pip's bundled copies of other packages are what image scanners report.
+RUN apk upgrade --no-cache \
+    && python3 -m pip uninstall --yes --root-user-action=ignore pip \
+    && rm -rf /usr/local/lib/python3.*/ensurepip
+
 # Create unprivileged user and persistent data dir
-RUN useradd --create-home --uid 10001 board \
+RUN addgroup -g 10001 board \
+    && adduser -D -u 10001 -G board board \
     && mkdir -p /data \
     && chown -R board:board /data /app
 
