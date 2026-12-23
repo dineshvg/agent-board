@@ -101,7 +101,7 @@ Use the project `global` by convention for hardware that several repositories sh
 | `AGENT_BOARD_PROJECT` | `web_server.py`, `mcp_server.py`, `board.py` | `default` | Default project. An invalid name stops the program that opens the database. |
 | `AGENT_BOARD_HOST` | `web_server.py` | `127.0.0.1` | Listen address. `--host` overrides it. |
 | `AGENT_BOARD_PORT` | `web_server.py` | `8787` | Listen port. `--port` overrides it. |
-| `AGENT_BOARD_ALLOWED_HOSTS` | `web_server.py` | empty | Extra host names accepted in the `Host` header, comma-separated, without ports. See [security](security.md#allowed-hosts). |
+| `AGENT_BOARD_ALLOWED_HOSTS` | `web_server.py` | empty | Extra host names accepted in the `Host` header, comma-separated. Ports are ignored. See [security](security.md#allowed-hosts). |
 | `AGENT_BOARD_STDIO_SCRIPT` | `web_server.py` | `mcp_server.py` next to `web_server.py` | Script path shown in the console's stdio snippet. It changes nothing else. |
 | `AGENT_BOARD_URL` | `mcp_server.py` | empty (direct mode) | Server base URL, without `/mcp`. |
 | `AGENT_BOARD_CLIENT` | `mcp_server.py` (forwarding mode) | `stdio-forwarder` | Client name sent until `initialize` supplies `clientInfo.name`. |

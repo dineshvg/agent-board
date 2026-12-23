@@ -1669,9 +1669,17 @@ def _hostname(authority: str) -> str:
         return ""
 
 
+def _allowed_host(entry: str) -> str:
+    """Host name of an AGENT_BOARD_ALLOWED_HOSTS entry, without any port."""
+    entry = entry.strip().lower()
+    if entry.count(":") > 1 and not entry.startswith("["):
+        return entry  # bare IPv6 address
+    return _hostname(entry)
+
+
 def make_handler(store: BoardStore):
     extra = os.environ.get("AGENT_BOARD_ALLOWED_HOSTS", "")
-    allowed_hosts = LOOPBACK_HOSTS | {h.strip().lower() for h in extra.split(",") if h.strip()}
+    allowed_hosts = LOOPBACK_HOSTS | {name for name in map(_allowed_host, extra.split(",")) if name}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:

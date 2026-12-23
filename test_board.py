@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 BOARD_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BOARD_DIR))
@@ -495,6 +496,26 @@ class InputHandlingTests(unittest.TestCase):
         handle_jsonrpc(self.store, {"jsonrpc": "2.0", "id": 1, "method": "initialize"}, project_hint="all")
         self.assertEqual(self.store.get_status(project="all")["agents"], [])
         self.assertEqual([c["project"] for c in self.store.get_mcp_info(project="all")["clients"]], ["default"])
+
+    def test_allowed_hosts_ignore_ports(self) -> None:
+        with mock.patch.dict(os.environ, {"AGENT_BOARD_ALLOWED_HOSTS": "Board.local:8787, fd00::1, [fd00::2]:80, :9"}):
+            url = self._serve()
+        for host, expected in [
+            ("board.local", 200),
+            ("board.local:1234", 200),
+            ("[fd00::1]:8787", 200),
+            ("[fd00::2]", 200),
+            ("", 403),
+            ("evil.example", 403),
+        ]:
+            with self.subTest(host=host):
+                req = urllib.request.Request(url + "/api/health", headers={"Host": host})
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        code = resp.status
+                except urllib.error.HTTPError as exc:
+                    code = exc.code
+                self.assertEqual(code, expected)
 
 
 
