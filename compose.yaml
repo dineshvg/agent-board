@@ -13,6 +13,7 @@ services:
       AGENT_BOARD_PROJECT: ${AGENT_BOARD_PROJECT:-default}
       AGENT_BOARD_HOST: 0.0.0.0
       AGENT_BOARD_PORT: "8787"
+      AGENT_BOARD_ALLOWED_HOSTS: ${AGENT_BOARD_ALLOWED_HOSTS:-}
       AGENT_BOARD_STDIO_SCRIPT: ${AGENT_BOARD_STDIO_SCRIPT:-/app/mcp_server.py}
     volumes:
       - agent_board_data:/data

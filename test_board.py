@@ -330,6 +330,28 @@ class McpAndHttpTests(unittest.TestCase):
         self.assertTrue(any(k.startswith("http:") for k in client_keys))
         self.assertTrue(mcp_info["buffered_calls"] >= 3)
 
+    def test_untrusted_requests_are_rejected(self) -> None:
+        def status(path: str, headers: dict[str, str], data: bytes | None = None) -> int:
+            req = urllib.request.Request(self.base_url + path, data=data, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status
+            except urllib.error.HTTPError as exc:
+                return exc.code
+
+        body = json.dumps({"sender": "x", "recipient": "all", "body": "probe"}).encode()
+        as_json = {"Content-Type": "application/json"}
+
+        self.assertEqual(status("/api/messages", {"Content-Type": "text/plain"}, body), 415)
+        self.assertEqual(status("/mcp", {"Content-Type": "text/plain"}, body), 415)
+        self.assertEqual(status("/api/messages", {**as_json, "Origin": "https://evil.example"}, body), 403)
+        self.assertEqual(status("/api/messages", {**as_json, "Origin": "null"}, body), 403)
+        self.assertEqual(status("/api/status", {"Host": "evil.example"}), 403)
+        self.assertEqual(self.store.list_messages(limit=10), [])
+
+        self.assertEqual(status("/api/messages", {**as_json, "Origin": self.base_url}, body), 201)
+        self.assertEqual(status("/api/status", {"Host": f"localhost:{self.port}"}), 200)
+
     def test_cli_smoke(self) -> None:
         env = os.environ.copy()
         env["AGENT_BOARD_DIR"] = self._tmp.name

@@ -31,6 +31,7 @@ from store import (  # noqa: E402
 )
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _TASK_ACTION_RE = re.compile(r"^/api/tasks/(\d+)/(claim|update)$")
 
 DASHBOARD_HTML = r"""<!doctype html>
@@ -1647,7 +1648,17 @@ DASHBOARD_HTML = r"""<!doctype html>
 """
 
 
+def _hostname(authority: str) -> str:
+    try:
+        return urllib.parse.urlsplit(f"//{authority}").hostname or ""
+    except ValueError:
+        return ""
+
+
 def make_handler(store: BoardStore):
+    extra = os.environ.get("AGENT_BOARD_ALLOWED_HOSTS", "")
+    allowed_hosts = LOOPBACK_HOSTS | {h.strip().lower() for h in extra.split(",") if h.strip()}
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stderr.write(f"[board] {self.address_string()} {fmt % args}\n")
@@ -1660,6 +1671,25 @@ def make_handler(store: BoardStore):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(raw)
+
+        def _reject_untrusted(self) -> bool:
+            """Block DNS rebinding and cross-site requests. True if a response was sent."""
+            host = self.headers.get("Host", "").strip().lower()
+            origin = self.headers.get("Origin")
+            if _hostname(host) not in allowed_hosts:
+                code, error = HTTPStatus.FORBIDDEN, "Host not allowed."
+            elif origin is not None and origin.strip().lower() != f"http://{host}":
+                code, error = HTTPStatus.FORBIDDEN, "Cross-origin requests are not allowed."
+            elif self.command == "POST" and self.headers.get_content_type() != "application/json":
+                code, error = HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Content-Type must be application/json."
+            else:
+                return False
+            # Drain the body so the client receives the response instead of a connection reset.
+            length = self.headers.get("Content-Length", "")
+            if length.isdigit() and int(length) <= MAX_BODY_BYTES:
+                self.rfile.read(int(length))
+            self._send_json(code, {"error": error})
+            return True
 
         def _read_json(self) -> Any:
             raw_len = self.headers.get("Content-Length")
@@ -1682,6 +1712,8 @@ def make_handler(store: BoardStore):
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
         def do_GET(self) -> None:  # noqa: N802
+            if self._reject_untrusted():
+                return
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
             try:
@@ -1759,6 +1791,8 @@ def make_handler(store: BoardStore):
                 self._handle_board_error(exc)
 
         def do_POST(self) -> None:  # noqa: N802
+            if self._reject_untrusted():
+                return
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
             try:
