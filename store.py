@@ -560,8 +560,7 @@ class BoardStore:
                 (proj, resource),
             ).fetchone()
             if not current:
-                for item in expired:
-                    self._append_event("lock.expired", "system", item["project"], item)
+                # Raising rolls the reap back, so the expiry is logged when it is committed.
                 raise NotFoundError(f"Resource '{resource}' is not locked in project '{proj}'.")
             if current["owner"] != agent and not force:
                 raise ConflictError(

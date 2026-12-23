@@ -517,6 +517,17 @@ class InputHandlingTests(unittest.TestCase):
                     code = exc.code
                 self.assertEqual(code, expected)
 
+    def test_expired_lock_is_logged_once(self) -> None:
+        self.store.lock_resource("a", "r")
+        with self.store._write_tx() as conn:
+            conn.execute("UPDATE locks SET expires_at = 0")
+        for _ in range(2):
+            with self.assertRaises(NotFoundError):
+                self.store.release_resource("a", "r")
+        self.store.get_status()
+        events = [e for e in self.store.read_events(limit=50) if e["type"] == "lock.expired"]
+        self.assertEqual(len(events), 1)
+
 
 
 if __name__ == "__main__":
