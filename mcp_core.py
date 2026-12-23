@@ -552,7 +552,7 @@ def handle_jsonrpc(
     }
 
 
-def serve_stdio(store: BoardStore) -> None:
+def serve_stdio(store: BoardStore, project_hint: str | None = None) -> None:
     session_client_name = "stdio-client"
     for raw_line in sys.stdin:
         line = raw_line.strip()
@@ -576,7 +576,9 @@ def serve_stdio(store: BoardStore) -> None:
             ci = params.get("clientInfo") if isinstance(params, dict) else None
             if isinstance(ci, dict) and ci.get("name"):
                 session_client_name = str(ci["name"])
-        resp = handle_jsonrpc(store, req, transport="stdio", client_name_hint=session_client_name)
+        resp = handle_jsonrpc(
+            store, req, transport="stdio", client_name_hint=session_client_name, project_hint=project_hint
+        )
         if resp is not None:
             sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
             sys.stdout.flush()

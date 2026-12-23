@@ -88,7 +88,8 @@ def main() -> int:
         _forward_stdio_to_http(remote_url)
         return 0
     store = BoardStore()
-    serve_stdio(store)
+    # Same scoping as the forwarder, which sends this as X-MCP-Project.
+    serve_stdio(store, project_hint=os.environ.get("AGENT_BOARD_PROJECT", "").strip() or None)
     return 0
 
 

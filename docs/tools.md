@@ -153,7 +153,7 @@ Claims an `open` task atomically and marks the agent `active`. Claiming a task y
 
 Errors: task not found, or not in the given project; task not `open` and not already claimed by this agent.
 
-A default project from `X-MCP-Project`, `?project=` or the forwarder's `AGENT_BOARD_PROJECT` counts as a given project here. The server's or a direct stdio process's own `AGENT_BOARD_PROJECT` does not. The same applies to `update_task`.
+A default project from `X-MCP-Project`, `?project=` or `AGENT_BOARD_PROJECT` of a stdio process (direct or forwarding) counts as a given project here. The HTTP server's own `AGENT_BOARD_PROJECT` does not. The same applies to `update_task`.
 
 ```bash
 ./board.py -p my-repo task claim --agent agy 1

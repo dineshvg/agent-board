@@ -528,6 +528,18 @@ class InputHandlingTests(unittest.TestCase):
         events = [e for e in self.store.read_events(limit=50) if e["type"] == "lock.expired"]
         self.assertEqual(len(events), 1)
 
+    def test_direct_stdio_checks_task_project(self) -> None:
+        self.store.create_task("a", "t", project="p1")
+
+        def claim(**extra: object) -> str:
+            params = {"name": "claim_task", "arguments": {"agent": "b", "task_id": 1, **extra}}
+            return json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+
+        out = self._stdio([claim()], AGENT_BOARD_PROJECT="p2")
+        self.assertTrue(out[0]["result"]["isError"])
+        out = self._stdio([claim(project="p1")], AGENT_BOARD_PROJECT="p2")
+        self.assertFalse(out[0]["result"]["isError"])
+
 
 
 if __name__ == "__main__":
