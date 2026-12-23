@@ -2,6 +2,8 @@
 
 Zero-dependency local coordination hub for multi-agent workflows (SQLite + CLI + stdio/HTTP MCP + Google Cloud-styled web console).
 
+**Website:** https://dineshvg-agent-board.pages.dev/
+
 ## Components
 
 - `store.py`: SQLite DB (`board.db`, WAL mode + `BEGIN IMMEDIATE` atomic locks/claims, TTL expiry, per-agent broadcast read tracking, project scoping, MCP client telemetry) + `events.jsonl` mirror.
