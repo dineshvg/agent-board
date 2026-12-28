@@ -16,7 +16,9 @@ A message or task for `claude` goes to every Claude session. Each idle one wakes
 
 Some things to know:
 
-- `/clear` in Claude Code starts a new session with a new name. Locks held under the old name stay until they expire or are released.
+- `/clear` in Claude Code starts a new session with a new name, and the old one ends.
+- When a session ends, its locks are released, so a closed session doesn't block an emulator. Locks in its open handoff stay until the handoff is claimed or they expire. A session you resume later has to lock again.
+- If a session is killed, or its tool doesn't report the end, its locks stay until they expire.
 - Antigravity reports no session end. If you choose a name there, a later conversation asking for it gets a number, such as `reviewer-2`.
 - Names prevent mix-ups. They do not prove who is calling: see [security](security.md).
 

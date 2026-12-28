@@ -313,6 +313,30 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual([t["id"] for t in self.store.list_tasks()], [second["id"]])
         self.assertEqual({lk["resource"] for lk in second["locks"]}, {"path:ui-tests/", "device:pixel"})
 
+    def test_ending_a_session_releases_its_locks(self) -> None:
+        self._working_agent()
+        self.store.lock_resource("agy", "path:docs/")
+        self.store.heartbeat("opencode", status="idle")
+        self.assertEqual(len(self.store.get_status()["locks"]), 3)
+        self.store.heartbeat("opencode", status="ended")
+        self.assertEqual([lk["owner"] for lk in self.store.get_status(project="all")["locks"]], ["agy"])
+
+    def test_ending_a_session_keeps_locks_in_its_open_handoff(self) -> None:
+        self._working_agent()
+        task = self.store.hand_off("opencode", reason="limit_reached")
+        self.store.lock_resource("opencode", "path:later/")
+        self.store.heartbeat("opencode", status="ended")
+        held = {lk["resource"] for lk in self.store.get_status()["locks"]}
+        self.assertEqual(held, {"path:ui-tests/", "device:pixel"})
+        self.assertEqual(set(self.store.claim_task("agy", task["id"])["moved_locks"]), held)
+
+    def test_ending_a_session_spares_the_same_name_in_another_project(self) -> None:
+        self.store.heartbeat("reviewer", project="other")
+        self.store.lock_resource("reviewer", "device:pixel", project="other")
+        self.store.lock_resource("reviewer", "path:x")
+        self.store.heartbeat("reviewer", status="ended")
+        self.assertEqual([lk["resource"] for lk in self.store.get_status(project="all")["locks"]], ["device:pixel"])
+
     def test_lock_held_by_a_third_agent_stays(self) -> None:
         self._working_agent()
         task = self.store.hand_off("opencode")
