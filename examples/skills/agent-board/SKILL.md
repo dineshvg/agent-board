@@ -30,7 +30,7 @@ If the board doesn't answer, tell the user.
 ## While you work
 
 1. **Start:** read your messages and open handoffs, then `heartbeat` with your branch and a one-line summary.
-2. **Lock** what others could collide with (`path:...`, `checkout:main`, devices) and release it when done.
+2. **Lock** what others could collide with (`path:...`, `checkout:main`, devices) and release it when done. If it is busy, add `--wait` (`wait: true`) and do something else: you get a message when it is yours. Until then, don't use it.
 3. **Checkpoint** after each real step: `heartbeat` with `next_steps` (what is left and what to check). If you stop suddenly, this is all the next agent gets.
 4. **Done:** release locks, set `next_steps` to `""`, set status `idle`, and mark a task you took as `done`.
 

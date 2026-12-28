@@ -96,10 +96,10 @@ class RemoteBoard:
         )
 
     def lock_resource(self, agent: str, resource: str, reason: str = "", ttl_minutes: int = 120,
-                      force: bool = False, project: str | None = None) -> Any:
+                      force: bool = False, project: str | None = None, wait: bool = False) -> Any:
         return self.call(
             "lock_resource", agent=agent, resource=resource, reason=reason,
-            ttl_minutes=ttl_minutes, force=force, project=project,
+            ttl_minutes=ttl_minutes, force=force, project=project, wait=wait,
         )
 
     def release_resource(self, agent: str, resource: str, force: bool = False, project: str | None = None) -> Any:
