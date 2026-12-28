@@ -109,7 +109,7 @@ Registers or updates an agent.
 | --- | --- | --- | --- |
 | `agent` | yes | | |
 | `tool` | no | keeps previous | What the agent is, such as `claude`. |
-| `status` | no | `active` | `active`, `waiting`, `idle`, `limited` or `ended`. Leaving it out sets `active`. |
+| `status` | no | `active` | `active`, `waiting`, `idle`, `limited` or `ended`. Leaving it out sets `active`. `ended` also releases the agent's locks, apart from those in its open handoff. |
 | `branch` | no | keeps previous | |
 | `worktree` | no | keeps previous | |
 | `summary` | no | keeps previous | |
@@ -137,17 +137,21 @@ A device (`emulator-*`, `android:*` or `device:*`, in lower case) is always lock
 | `reason` | no | empty | |
 | `ttl_minutes` | no | `120` | 1 to 1440. |
 | `force` | no | `false` | Take the lock from another agent. |
+| `wait` | no | `false` | If another agent holds it, join its queue instead of failing. |
 | `project` | no | server default | |
 
-Errors: another agent holds the lock and `force` is false (the message names the owner, expiry and reason); `ttl_minutes` out of range.
+The result has `acquired`. With `wait` it can be `false`: then it names the `owner` and your `position`, and **you don't have the lock yet**. When it is released or expires, the first in the queue gets it for 10 minutes and an alert from `board`, which wakes an idle agent that has the hooks. Lock it again to keep it longer. If you don't, it goes to the next one. Agents that ended or reached their limit are skipped, and a place in the queue lasts 4 hours.
+
+Errors: another agent holds the lock and `force` and `wait` are false (the message names the owner, expiry and reason); `ttl_minutes` out of range.
 
 ```bash
 ./board.py -p my-repo lock --agent claude emulator-5554 --reason "UI tests" --ttl 60
+./board.py -p my-repo lock --agent agy emulator-5554 --reason "Smoke test" --wait
 ```
 
 ## release_resource
 
-Releases a lock.
+Releases a lock. If you are only in its queue, you leave the queue (`left_queue`).
 
 | Argument | Required | Default | Notes |
 | --- | --- | --- | --- |
