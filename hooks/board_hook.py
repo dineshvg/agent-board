@@ -39,6 +39,7 @@ HOME = Path(os.environ.get("AGENT_BOARD_HOME", "~/.agent-board")).expanduser()
 WARN_PERCENT = 85.0
 POLL_SECONDS = 30
 USAGE_SECONDS = 300
+USAGE_STEP = 5.0
 WAIT_SECONDS = 60
 WATCH_SECONDS = 8 * 60 * 60
 MAX_WAKES_PER_HOUR = 10
@@ -258,6 +259,20 @@ class Hook:
             return None
         return float(seen["percent"]), float(seen["resets_at"])
 
+    def report_usage(self) -> None:
+        """Keep the board's overview current, but only when the number really moved."""
+        usage = self.usage()
+        if not usage:
+            return
+        percent, resets_at = usage
+        told = _load(self.state_name).get("usage_told")
+        if told and abs(told[0] - percent) < USAGE_STEP and abs(told[1] - resets_at) < 600:
+            return
+        self.board.heartbeat(
+            self.agent, project=self.project, limit_used_percent=percent, limit_resets_at=resets_at
+        )
+        _save(self.state_name, _load(self.state_name) | {"usage_told": [percent, resets_at]})
+
     def limit_warning(self) -> str:
         """Once per limit window, when the allowance is nearly used up."""
         usage = self.usage()
@@ -318,6 +333,7 @@ class Hook:
         if not due:
             return ""
         self.identify()
+        self.report_usage()
         if session_start:
             self.board.heartbeat(self.agent, project=self.project, tool=self.tool, **self.where())
         parts = [self.news(session_start), self.limit_warning()]
