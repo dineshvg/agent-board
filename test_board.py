@@ -392,7 +392,7 @@ class AgentNameTests(unittest.TestCase):
         self.age(ended, 2 * 86400)
         for name in (holder, quiet, "by-hand"):
             self.age(name, 8 * 86400)
-        self.name("d")
+        self.name("d", name="newcomer")  # A generated name could reuse a dropped one.
         left = {a["name"] for a in self.store.get_status()["agents"]}
         self.assertEqual(left & {ended, holder, quiet, "by-hand"}, {holder, "by-hand"})
 
