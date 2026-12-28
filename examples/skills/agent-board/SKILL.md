@@ -44,6 +44,7 @@ Tasks are named after their creator and title, such as `claude-maple/fix-login-b
 
 ```bash
 $B -p <project> task add --from <you> "Fix login button"
+$B -p <project> task add --from <you> "Test the login" --blocked-by <you>/fix-login-button   # not before that is done
 $B -p <project> task claim --agent <you> claude-maple/fix-login-button
 $B -p <project> task update --agent <you> claude-maple/fix-login-button --status done --result "..." \
   --commit "$(git rev-parse HEAD)" --test-command "<what you ran>" --exit-code <what it returned>
