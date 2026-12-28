@@ -11,6 +11,7 @@ import contextlib
 import fcntl
 import json
 import os
+import random
 import re
 import sqlite3
 import time
@@ -18,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-VALID_AGENT_STATUSES = ("active", "waiting", "idle", "limited")
+VALID_AGENT_STATUSES = ("active", "waiting", "idle", "limited", "ended")
 VALID_TASK_STATUSES = ("open", "claimed", "blocked", "done", "cancelled")
 VALID_MESSAGE_KINDS = ("note", "question", "handoff", "ack", "alert")
 
@@ -29,6 +30,23 @@ VALID_HANDOFF_REASONS = ("limit_soon", "limit_reached", "manual")
 # An automatic handoff is not repeated while one claimed within this window covers it.
 HANDOFF_WINDOW_SECONDS = 5 * 60 * 60
 NO_CHECKPOINT = "No checkpoint saved. Check the branch, git status and the board messages."
+
+# A message or task for one of these names goes to every session of that tool.
+KNOWN_TOOLS = ("claude", "agy", "opencode", "copilot")
+RESERVED_NAMES = ("all", "human", *KNOWN_TOOLS)
+# Sessions that ended or went quiet are dropped from the agent list after this long.
+ENDED_AGENT_SECONDS = 24 * 60 * 60
+UNSEEN_AGENT_SECONDS = 7 * 24 * 60 * 60
+NAME_WORDS = (
+    "acorn alder amber anchor apple aspen badger bamboo basil beacon birch bison bramble breeze brook "
+    "canyon cedar cherry cinder cliff clover cobalt comet copper coral cove crane crater cypress daisy "
+    "dawn delta dune ember falcon fern fjord flint forest fox galaxy garnet ginger glacier granite grove "
+    "harbor hazel heron holly indigo iris ivy jade jasper juniper kestrel lagoon larch lark laurel lemon "
+    "lilac linden lotus lynx magnet mango maple marsh meadow mesa mint moss nebula nettle nutmeg oak "
+    "ocean olive onyx opal orchid osprey otter panda pebble pepper pine plum poppy prairie quartz "
+    "quill raven reef ridge river robin rowan saffron sage sequoia slate sparrow spruce summit swift "
+    "tansy thistle thyme tiger topaz tulip tundra walnut willow wren yarrow zephyr"
+).split()
 
 _NAME_RE = re.compile(r"^[a-zA-Z0-9._:/@+-]{1,120}$")
 
@@ -349,7 +367,14 @@ class BoardStore:
 
     def _add_handoff_columns(self, conn: sqlite3.Connection) -> None:
         added = {
-            "agents": {"next_steps": "TEXT", "limit_used_percent": "REAL", "limit_resets_at": "REAL"},
+            "agents": {
+                "next_steps": "TEXT",
+                "limit_used_percent": "REAL",
+                "limit_resets_at": "REAL",
+                "tool": "TEXT",
+                "session": "TEXT",
+                "start_message_id": "INTEGER",
+            },
             "tasks": {
                 "kind": "TEXT NOT NULL DEFAULT 'task'",
                 "handoff_from": "TEXT",
@@ -363,6 +388,9 @@ class BoardStore:
             for name, ddl in columns.items():
                 if name not in have:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+        # Agents from before names and tools were separate were named after their tool.
+        marks = ", ".join("?" * len(KNOWN_TOOLS))
+        conn.execute(f"UPDATE agents SET tool = name WHERE tool IS NULL AND name IN ({marks})", KNOWN_TOOLS)
 
     def _append_event(self, event_type: str, actor: str, project: str, data: dict[str, Any]) -> None:
         record = {
@@ -469,9 +497,11 @@ class BoardStore:
         next_steps: str | None = None,
         limit_used_percent: float | None = None,
         limit_resets_at: float | None = None,
+        tool: str | None = None,
     ) -> dict[str, Any]:
         proj = self._resolve_project(project)
         agent = _validate_identifier(agent, "agent")
+        tool = _validate_identifier(tool, "tool") if (tool or "").strip() else None
         if status not in VALID_AGENT_STATUSES:
             raise ValidationError(f"status must be one of: {', '.join(VALID_AGENT_STATUSES)}")
         now = time.time()
@@ -481,6 +511,7 @@ class BoardStore:
                 "SELECT * FROM agents WHERE project = ? AND name = ?",
                 (proj, agent),
             ).fetchone()
+            final_tool = tool or (existing["tool"] if existing else None) or (agent if agent in KNOWN_TOOLS else None)
             final_branch = branch if branch is not None else (existing["branch"] if existing else None)
             final_worktree = worktree if worktree is not None else (existing["worktree"] if existing else None)
             final_summary = summary if summary is not None else (existing["summary"] if existing else None)
@@ -492,9 +523,10 @@ class BoardStore:
             conn.execute(
                 """
                 INSERT INTO agents (project, name, status, branch, worktree, summary, updated_at, updated_iso,
-                                    next_steps, limit_used_percent, limit_resets_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    next_steps, limit_used_percent, limit_resets_at, tool)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(project, name) DO UPDATE SET
+                    tool = excluded.tool,
                     next_steps = excluded.next_steps,
                     limit_used_percent = excluded.limit_used_percent,
                     limit_resets_at = excluded.limit_resets_at,
@@ -506,17 +538,134 @@ class BoardStore:
                     updated_iso = excluded.updated_iso
                 """,
                 (proj, agent, status, final_branch, final_worktree, final_summary, now, iso,
-                 final_next, final_used, final_resets),
+                 final_next, final_used, final_resets, final_tool),
             )
-            row = dict(
-                conn.execute("SELECT * FROM agents WHERE project = ? AND name = ?", (proj, agent)).fetchone()
-            )
+            row = self._agent_row(conn, proj, agent)
         self._append_event(
             "heartbeat",
             agent,
             proj,
             {"status": status, "branch": final_branch, "worktree": final_worktree, "summary": final_summary},
         )
+        return row
+
+    @staticmethod
+    def _agent_row(conn: sqlite3.Connection, project: str, name: str) -> dict[str, Any]:
+        row = dict(conn.execute("SELECT * FROM agents WHERE project = ? AND name = ?", (project, name)).fetchone())
+        del row["session"]  # Only the session itself needs to know it.
+        return row
+
+    @staticmethod
+    def _addresses(conn: sqlite3.Connection, agent: str) -> list[str]:
+        """The names that reach this agent: its own, its tool's and 'all'."""
+        rows = conn.execute("SELECT DISTINCT tool FROM agents WHERE name = ? AND tool IS NOT NULL", (agent,))
+        return list(dict.fromkeys([agent, *(r["tool"] for r in rows), "all"]))
+
+    @staticmethod
+    def _drop_old_sessions(conn: sqlite3.Connection, now: float) -> None:
+        conn.execute(
+            """
+            DELETE FROM agents
+            WHERE session IS NOT NULL
+              AND ((status = 'ended' AND updated_at < ?) OR updated_at < ?)
+              AND name NOT IN (SELECT owner FROM locks)
+              AND name NOT IN (SELECT claimed_by FROM tasks WHERE status = 'claimed' AND claimed_by IS NOT NULL)
+            """,
+            (now - ENDED_AGENT_SECONDS, now - UNSEEN_AGENT_SECONDS),
+        )
+
+    @staticmethod
+    def _new_name(conn: sqlite3.Connection, tool: str) -> str:
+        """A name nobody has used in any project, as 'global' locks are told apart by name."""
+        used = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM agents UNION SELECT owner FROM locks "
+                "UNION SELECT sender FROM messages UNION SELECT recipient FROM messages "
+                "UNION SELECT created_by FROM tasks UNION SELECT assigned_to FROM tasks "
+                "UNION SELECT claimed_by FROM tasks"
+            )
+        }
+        words = random.sample(NAME_WORDS, len(NAME_WORDS))
+        number = 1
+        while True:
+            suffix = f"-{number}" if number > 1 else ""
+            for word in words:
+                if f"{tool}-{word}{suffix}" not in used:
+                    return f"{tool}-{word}{suffix}"
+            number += 1
+
+    @staticmethod
+    def _free_name(conn: sqlite3.Connection, wanted: str) -> str:
+        """The chosen name, numbered if another running session has it."""
+        running = {
+            row["name"]
+            for row in conn.execute("SELECT name FROM agents WHERE session IS NOT NULL AND status != 'ended'")
+        }
+        name, number = wanted, 1
+        while name in running:
+            number += 1
+            name = f"{wanted}-{number}"
+        return name
+
+    def register_agent(
+        self,
+        tool: str,
+        session: str | None = None,
+        name: str | None = None,
+        branch: str | None = None,
+        worktree: str | None = None,
+        since_id: int | None = None,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """Give a session its own name. The same session gets the same name again.
+
+        A new name starts reading broadcasts after since_id (default: the newest message).
+        """
+        proj = self._resolve_project(project)
+        tool = _validate_identifier(tool, "tool")
+        session = _validate_identifier(session, "session") if (session or "").strip() else None
+        name = _validate_identifier(name, "name") if (name or "").strip() else None
+        if name and (name in RESERVED_NAMES or name == tool):
+            raise ValidationError(f"'{name}' cannot be an agent name. Pick one that is not a tool, 'all' or 'human'.")
+        now = time.time()
+        iso = _utc_now_iso(now)
+
+        with self._write_tx() as conn:
+            self._drop_old_sessions(conn, now)
+            mine = None
+            if session:
+                mine = conn.execute(
+                    "SELECT name FROM agents WHERE project = ? AND tool = ? AND session = ?", (proj, tool, session)
+                ).fetchone()
+            if mine:
+                agent = mine["name"]
+                conn.execute(
+                    """
+                    UPDATE agents SET status = CASE WHEN status = 'ended' THEN 'active' ELSE status END,
+                        branch = COALESCE(?, branch), worktree = COALESCE(?, worktree),
+                        updated_at = ?, updated_iso = ?
+                    WHERE project = ? AND name = ?
+                    """,
+                    (branch, worktree, now, iso, proj, agent),
+                )
+            else:
+                agent = self._free_name(conn, name) if name else self._new_name(conn, tool)
+                start = since_id
+                if start is None:
+                    start = conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0]
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO agents (project, name, status, branch, worktree, updated_at, updated_iso,
+                                                   tool, session, start_message_id)
+                    VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (proj, agent, branch, worktree, now, iso, tool, session, start),
+                )
+            row = self._agent_row(conn, proj, agent)
+
+        if not mine:
+            self._append_event("agent.register", agent, proj, {"tool": tool})
         return row
 
     def lock_resource(
@@ -934,8 +1083,11 @@ class BoardStore:
         elif not include_closed:
             clauses.append("status NOT IN ('done', 'cancelled')")
         if assigned_to:
-            clauses.append("(assigned_to = ? OR assigned_to IS NULL OR claimed_by = ?)")
-            params.extend([assigned_to, assigned_to])
+            with self._read_conn() as conn:
+                addresses = self._addresses(conn, assigned_to)
+            marks = ", ".join("?" * len(addresses))
+            clauses.append(f"(assigned_to IN ({marks}) OR assigned_to IS NULL OR claimed_by = ?)")
+            params.extend([*addresses, assigned_to])
 
         sql = "SELECT * FROM tasks"
         if clauses:
@@ -1003,20 +1155,32 @@ class BoardStore:
         proj = self._resolve_project(project, allow_all=True)
         agent = _validate_identifier(agent, "agent")
         limit = max(1, min(limit, 200))
-        clauses = ["(m.recipient = ? OR m.recipient = 'all')", "m.sender != ?"]
-        params: list[Any] = [agent, agent, agent]
+        with self._read_conn() as conn:
+            addresses = self._addresses(conn, agent)
+        clauses = [f"m.recipient IN ({', '.join('?' * len(addresses))})", "m.sender != ?"]
+        params: list[Any] = [agent, *addresses, agent]
         if proj != "all":
             clauses.append("m.project = ?")
             params.append(proj)
         if unread_only:
             clauses.append("r.message_id IS NULL")
+            # What was broadcast before this agent got its name is not news to it.
+            clauses.append(
+                "(m.recipient = ? OR m.id > COALESCE((SELECT a.start_message_id FROM agents a "
+                "WHERE a.project = m.project AND a.name = ?), 0))"
+            )
+            params.extend([agent, agent])
         if since_id is not None:
             clauses.append("m.id > ?")
             params.append(since_id)
         if important_only:
             # Worth interrupting an agent for: meant for it, from the user, or urgent.
-            clauses.append("(m.recipient = ? OR m.sender = 'human' OR m.kind IN ('handoff', 'alert'))")
-            params.append(agent)
+            direct = [a for a in addresses if a != "all"]
+            clauses.append(
+                f"(m.recipient IN ({', '.join('?' * len(direct))}) "
+                "OR m.sender = 'human' OR m.kind IN ('handoff', 'alert'))"
+            )
+            params.extend(direct)
         params.append(limit)
         sql = f"""
             SELECT m.*,
@@ -1052,10 +1216,12 @@ class BoardStore:
         count = 0
         acked_projects: set[str] = set()
         with self._write_tx() as conn:
+            addresses = self._addresses(conn, agent)
+            marks = ", ".join("?" * len(addresses))
             for msg_id in message_ids:
                 row = conn.execute(
-                    "SELECT id, project FROM messages WHERE id = ? AND (recipient = ? OR recipient = 'all')",
-                    (msg_id, agent),
+                    f"SELECT id, project FROM messages WHERE id = ? AND recipient IN ({marks})",
+                    (msg_id, *addresses),
                 ).fetchone()
                 if not row:
                     continue
@@ -1142,23 +1308,26 @@ class BoardStore:
             for r in agent_rows:
                 a_proj = r["project"]
                 name = r["name"]
+                addresses = self._addresses(conn, name)
                 unread = conn.execute(
-                    """
+                    f"""
                     SELECT COUNT(*) FROM messages m
                     LEFT JOIN message_reads mr
                         ON mr.message_id = m.id AND mr.agent = ?
                     WHERE m.project = ?
-                      AND (m.recipient = ? OR m.recipient = 'all')
+                      AND m.recipient IN ({', '.join('?' * len(addresses))})
                       AND m.sender != ?
                       AND mr.message_id IS NULL
+                      AND (m.recipient = ? OR m.id > ?)
                     """,
-                    (name, a_proj, name, name),
+                    (name, a_proj, *addresses, name, name, r["start_message_id"] or 0),
                 ).fetchone()[0]
                 age_min = round(max(0.0, (now - r["updated_at"]) / 60.0), 1)
                 agents.append(
                     {
                         "project": a_proj,
                         "name": name,
+                        "tool": r["tool"],
                         "status": r["status"],
                         "branch": r["branch"],
                         "worktree": r["worktree"],
@@ -1240,8 +1409,10 @@ class BoardStore:
             params.append(proj)
         if agent and agent != "all":
             agent = _validate_identifier(agent, "agent")
-            clauses.append("(m.sender = ? OR m.recipient = ? OR m.recipient = 'all')")
-            params.extend([agent, agent])
+            with self._read_conn() as conn:
+                addresses = self._addresses(conn, agent)
+            clauses.append(f"(m.sender = ? OR m.recipient IN ({', '.join('?' * len(addresses))}))")
+            params.extend([agent, *addresses])
         params.append(limit)
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"""

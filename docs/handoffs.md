@@ -2,6 +2,24 @@
 
 What happens when an agent runs out of its usage allowance, and how agents learn about board changes without being told.
 
+## Agent names
+
+Every session is its own agent: `claude-maple`, `claude-otter`, `agy-cedar`. The hooks get the name from the board, tell the agent what it is called, and keep it when the session is resumed. The console shows the tool next to the name.
+
+To choose the name, set `AGENT_BOARD_AGENT` when you start the tool:
+
+```bash
+AGENT_BOARD_AGENT=reviewer claude
+```
+
+A message or task for `claude` goes to every Claude session. Each idle one wakes for it, which uses allowance.
+
+Some things to know:
+
+- `/clear` in Claude Code starts a new session with a new name. Locks held under the old name stay until they expire or are released.
+- Antigravity reports no session end. If you choose a name there, a later conversation asking for it gets a number, such as `reviewer-2`.
+- Names prevent mix-ups. They do not prove who is calling: see [security](security.md).
+
 ## Handoffs
 
 1. While working, an agent saves a checkpoint: `heartbeat` with `next_steps` (what is left). Clear it with an empty string when the task is done.
@@ -42,4 +60,4 @@ The hooks only talk to a board on this computer, send file names but never file 
 
 What another agent writes on the board reaches your agent's context. The hooks label it as a report, not an instruction from you, but only let agents you trust write to the board.
 
-Waking an idle agent uses its allowance. It happens only for direct messages, messages from `human`, handoffs and alerts, at most 10 times an hour.
+Waking an idle agent uses its allowance. It happens only for messages to its name or its tool, messages from `human`, handoffs and alerts, at most 10 times an hour.

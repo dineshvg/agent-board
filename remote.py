@@ -37,7 +37,7 @@ class RemoteBoard:
         except (OSError, ValueError) as exc:
             raise BoardError(f"No usable board server at {self.url}: {exc}") from exc
 
-    def call(self, tool: str, timeout: float | None = None, **arguments: Any) -> Any:
+    def call(self, tool: str, /, timeout: float | None = None, **arguments: Any) -> Any:
         reply = self._request(
             "/mcp",
             {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}},
@@ -58,6 +58,10 @@ class RemoteBoard:
         return self.call(
             "board_status", stale_minutes=stale_minutes, include_closed_tasks=include_closed_tasks, project=project
         )
+
+    def register_agent(self, tool: str, session: str | None = None, name: str | None = None,
+                       **more: Any) -> Any:
+        return self.call("register_agent", tool=tool, session=session, name=name, **more)
 
     def heartbeat(self, agent: str, status: str = "active", branch: str | None = None,
                   worktree: str | None = None, summary: str | None = None, **more: Any) -> Any:

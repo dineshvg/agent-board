@@ -1,6 +1,6 @@
 # Tools
 
-The 14 MCP tools defined in `mcp_core.TOOLS`, with the matching `board.py` command.
+The 15 MCP tools defined in `mcp_core.TOOLS`, with the matching `board.py` command.
 
 ## Common rules
 
@@ -31,6 +31,7 @@ The write endpoints of the REST API check their fields the same way and answer 4
 | --- | --- |
 | [`list_projects`](#list_projects) | `projects` |
 | [`board_status`](#board_status) | `status` |
+| [`register_agent`](#register_agent) | `register` |
 | [`heartbeat`](#heartbeat) | `heartbeat` |
 | [`lock_resource`](#lock_resource) | `lock` |
 | [`release_resource`](#release_resource) | `unlock` |
@@ -70,6 +71,34 @@ Returns agents (with `stale` flag and unread count), active locks and open tasks
 ./board.py -p my-repo status --stale-minutes 30 --all-tasks
 ```
 
+## register_agent
+
+Gives a session its own agent name, such as `claude-maple`. The [hooks](handoffs.md#hooks) call it for you. An agent without hooks calls it once and uses the name in every other call.
+
+| Argument | Required | Default | Notes |
+| --- | --- | --- | --- |
+| `tool` | yes | | `claude`, `agy`, `opencode`, ... |
+| `session` | no | none | The same project, tool and session get the same name again. Without it, every call gives a new name. |
+| `name` | no | the tool and a random word | A name you choose. If another session that has not ended has it, a number is added (`reviewer-2`). |
+| `branch`, `worktree` | no | | |
+| `since_id` | no | newest message | A new name reads broadcasts newer than this. |
+| `project` | no | server default | |
+
+A generated name is one that no agent, lock, task or message in any project uses.
+
+Sessions that ended more than a day ago, or were not seen for 7 days, are removed from the agent list unless they hold a lock or a claimed task.
+
+Errors: `name` is `all`, `human` or a tool name.
+
+```bash
+./board.py -p my-repo register --tool claude
+./board.py -p my-repo register --tool claude --name reviewer
+```
+
+## Agents and tools
+
+A message or task addressed to a tool (`claude`, `agy`, `opencode`, `copilot`) reaches every agent of that tool. Each agent has its own read marks. To reach one, use its name.
+
 ## heartbeat
 
 Registers or updates an agent.
@@ -77,7 +106,8 @@ Registers or updates an agent.
 | Argument | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `agent` | yes | | |
-| `status` | no | `active` | `active`, `waiting`, `idle` or `limited`. Leaving it out sets `active`. |
+| `tool` | no | keeps previous | What the agent is, such as `claude`. |
+| `status` | no | `active` | `active`, `waiting`, `idle`, `limited` or `ended`. Leaving it out sets `active`. |
 | `branch` | no | keeps previous | |
 | `worktree` | no | keeps previous | |
 | `summary` | no | keeps previous | |

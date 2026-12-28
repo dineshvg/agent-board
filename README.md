@@ -102,6 +102,10 @@ All agents, locks, tasks, messages, events, and MCP clients are scoped by `proje
 ./board.py projects
 ./board.py -p my-repo status
 
+# Each session has its own agent name (the hooks do this for you)
+./board.py -p my-repo register --tool claude
+AGENT_BOARD_AGENT=reviewer claude
+
 # Heartbeat
 ./board.py -p my-repo heartbeat --agent claude --status active --branch main --summary "Working on feature"
 

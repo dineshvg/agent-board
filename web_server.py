@@ -1181,15 +1181,32 @@ DASHBOARD_HTML = r"""<!doctype html>
 
     function updateFilterOptions(agents) {
       const cur = filterEl.value;
-      const names = new Set(["all", ...agents.map(a => a.name)]);
-      const existing = new Set([...filterEl.options].map(o => o.value));
-      if (names.size === existing.size && [...names].every(n => existing.has(n))) return;
+      const tools = [...new Set(agents.map(a => a.tool).filter(Boolean))].sort();
+      const names = [...new Set(agents.map(a => a.name))].sort();
+      const options = [
+        ["all", "All agents"],
+        ...tools.map(t => [`tool:${t}`, `All ${t}`]),
+        ...names.map(n => [n, n]),
+      ];
+      const existing = [...filterEl.options].map(o => o.value);
+      if (JSON.stringify(existing) === JSON.stringify(options.map(o => o[0]))) return;
       filterEl.innerHTML = "";
-      filterEl.appendChild(el("option", { value: "all", text: "All agents" }));
-      for (const n of [...names].filter(x => x !== "all").sort()) {
-        filterEl.appendChild(el("option", { value: n, text: n }));
-      }
-      if (names.has(cur)) filterEl.value = cur;
+      for (const [value, text] of options) filterEl.appendChild(el("option", { value, text }));
+      if (options.some(o => o[0] === cur)) filterEl.value = cur;
+    }
+
+    // The agent names the filter stands for, or null for no filter.
+    function filteredNames() {
+      const f = filterEl.value;
+      if (f === "all") return null;
+      if (!f.startsWith("tool:")) return new Set([f]);
+      const tool = f.slice(5);
+      const agents = lastData ? lastData.status.agents : [];
+      return new Set([tool, ...agents.filter(a => a.tool === tool).map(a => a.name)]);
+    }
+
+    function toolPill(a) {
+      return a.tool && a.tool !== a.name ? el("span", { class: "pill", style: "margin-left:6px;", text: a.tool }) : null;
     }
 
     function buildTable(headers, rows, emptyText) {
@@ -1215,26 +1232,28 @@ DASHBOARD_HTML = r"""<!doctype html>
         return a.limit_resets_iso ? `limited until ${shortTime(a.limit_resets_iso)}` : "limited";
       }
       const used = a.limit_used_percent >= 70 ? ` · ${Math.round(a.limit_used_percent)}% of limit` : "";
-      return (a.stale ? `${a.status} (stale)` : a.status) + used;
+      return (a.stale && a.status !== "ended" ? `${a.status} (stale)` : a.status) + used;
     }
 
     function agentStateClass(a) {
       if (a.status === "limited") return "err";
+      if (a.status === "ended") return "";
       if (a.stale || a.limit_used_percent >= 85) return "warn";
       return a.status === "active" ? "ok" : "";
     }
 
     function renderAgents(agents, targetId, compact = false) {
-      const f = filterEl.value;
+      const names = filteredNames();
       const showProj = currentProject === "all";
       const list = agents.filter(a =>
-        (f === "all" || a.name === f) && matchesSearch(a.project, a.name, a.status, a.branch, a.worktree, a.summary)
+        (!names || names.has(a.name)) && matchesSearch(a.project, a.name, a.tool, a.status, a.branch, a.worktree, a.summary)
       );
       if (compact) {
         const rows = list.map(a => {
           const dotCls = agentStateClass(a);
           return el("tr", {},
             el("td", {}, el("span", { class: "pill" }, el("span", { class: `dot ${dotCls}` }), a.name),
+              toolPill(a),
               showProj ? el("span", { class: "pill primary", style: "margin-left:6px;", text: a.project }) : null),
             el("td", { class: "muted", text: agentState(a) }),
             el("td", { class: "mono truncate", text: a.branch || "—" }),
@@ -1246,7 +1265,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       }
       const rows = list.map(a => {
         return el("tr", {},
-          el("td", {}, el("strong", { text: a.name })),
+          el("td", {}, el("strong", { text: a.name }), toolPill(a)),
           el("td", {}, el("span", { class: "pill primary", text: a.project })),
           el("td", {}, el("span", { class: `pill ${agentStateClass(a)}`, text: agentState(a) })),
           el("td", { class: "mono", text: a.branch || "—" }),
@@ -1356,9 +1375,9 @@ DASHBOARD_HTML = r"""<!doctype html>
     }
 
     function renderLocks(locks, targetId, withActions = true) {
-      const f = filterEl.value;
+      const names = filteredNames();
       const list = locks.filter(l =>
-        (f === "all" || l.owner === f) && matchesSearch(l.resource, l.owner, l.reason)
+        (!names || names.has(l.owner)) && matchesSearch(l.resource, l.owner, l.reason)
       );
       const rows = list.map(l => {
         const pct = Math.max(4, Math.min(100, (l.remaining_minutes / 120) * 100));
@@ -1399,9 +1418,12 @@ DASHBOARD_HTML = r"""<!doctype html>
     }
 
     function renderTasks(tasks) {
-      const f = filterEl.value;
+      const names = filteredNames();
+      // A task for a tool is also one for each of its agents.
+      const picked = lastData && lastData.status.agents.find(a => a.name === filterEl.value);
       const list = tasks.filter(t =>
-        (f === "all" || t.claimed_by === f || t.assigned_to === f || t.created_by === f)
+        (!names || names.has(t.claimed_by) || names.has(t.assigned_to) || names.has(t.created_by)
+          || (picked && t.assigned_to === picked.tool))
         && matchesSearch(t.id, t.title, t.details, t.status, t.kind, t.branch, t.claimed_by, t.assigned_to, t.files.join(" "))
       );
       const rows = list.map(t => {
@@ -1465,8 +1487,11 @@ DASHBOARD_HTML = r"""<!doctype html>
       const root = document.getElementById(targetId);
       root.innerHTML = "";
       const reader = getReader();
+      // One agent is filtered by the server; a whole tool is filtered here.
+      const group = filterEl.value.startsWith("tool:") ? filteredNames() : null;
       const list = messages.filter(m =>
-        (compact || msgKindFilter === "all" || m.kind === msgKindFilter)
+        (!group || m.recipient === "all" || group.has(m.sender) || group.has(m.recipient))
+        && (compact || msgKindFilter === "all" || m.kind === msgKindFilter)
         && matchesSearch(m.sender, m.recipient, m.kind, m.subject, m.body)
       );
       const shown = compact ? list.slice(0, 5) : list;
@@ -1526,10 +1551,11 @@ DASHBOARD_HTML = r"""<!doctype html>
     }
 
     function renderAll(data) {
+      lastData = data;
       const { projectsResp, status, messages, events, mcp } = data;
       updateProjectOptions(projectsResp);
       updateFilterOptions(status.agents);
-      const activeAgents = status.agents.filter(a => !a.stale).length;
+      const activeAgents = status.agents.filter(a => !a.stale && a.status !== "ended").length;
       const openTasks = status.tasks.filter(t => t.status !== "done" && t.status !== "cancelled").length;
 
       const scopeLabel = currentProject === "all" ? "all projects" : `project: ${currentProject}`;
@@ -1570,7 +1596,7 @@ DASHBOARD_HTML = r"""<!doctype html>
         const p = encodeURIComponent(currentProject || projectsResp.default_project);
         const [status, messages, events, mcp] = await Promise.all([
           api(`/api/status?project=${p}&all_tasks=${closed}`),
-          api(`/api/messages?project=${p}&agent=${encodeURIComponent(f)}&limit=100`),
+          api(`/api/messages?project=${p}&agent=${encodeURIComponent(f.startsWith("tool:") ? "all" : f)}&limit=100`),
           api(`/api/events?project=${p}&limit=60`),
           api(`/api/mcp?project=${p}&limit=50`),
         ]);

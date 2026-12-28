@@ -3,6 +3,9 @@
 
 Usage: board_hook.py <claude|agy|opencode> <event>, with the hook's JSON on stdin.
 
+Every session gets its own name on the board, such as claude-maple, or the one
+set in AGENT_BOARD_AGENT.
+
 It tells an agent about board messages and handoffs, warns it before its usage
 limit, hands its work over when the limit is reached and wakes an idle agent.
 
@@ -128,13 +131,70 @@ def _safe(name: str) -> str:
 
 
 class Hook:
-    def __init__(self, agent: str, payload: dict[str, Any], config: dict[str, str]) -> None:
-        self.agent = agent
+    def __init__(self, tool: str, payload: dict[str, Any], config: dict[str, str]) -> None:
+        self.tool = tool
         self.payload = payload
         self.cwd = cwd_of(payload)
         self.project = config["project"]
-        self.board = RemoteBoard(config["url"], client=f"hook:{agent}", timeout=4.0)
-        self.state_name = _safe(f"{self.project}-{agent}")
+        self.board = RemoteBoard(config["url"], client=f"hook:{tool}", timeout=4.0)
+        self.session = str(payload.get("session_id") or payload.get("conversationId") or "")
+        self.session = _safe(self.session) if self.session else ""
+        # What any session of this tool saw last, so that a new one starts from there.
+        self.tool_state = _safe(f"{self.project}-{tool}")
+        self.state_name = _safe(f"{self.project}-{tool}-{self.session}") if self.session else self.tool_state
+        self.agent = str(_load(self.state_name).get("name") or tool) if self.session else self._chosen() or tool
+        self.renamed = False
+
+    # -- identity ---------------------------------------------------------------
+
+    @staticmethod
+    def _chosen() -> str:
+        return os.environ.get("AGENT_BOARD_AGENT", "").strip()
+
+    def identify(self) -> None:
+        """Get this session's own name from the board, which also shows it as seen."""
+        if not self.session:
+            return
+        since = _load(self.tool_state).get("seen_id")
+        wanted = self._chosen()
+        try:
+            try:
+                row = self._register(wanted, since)
+            except BoardError as exc:
+                if not wanted or "cannot be an agent name" not in str(exc) and "Invalid name" not in str(exc):
+                    raise
+                print(f"agent-board hook: {exc}", file=sys.stderr)
+                row = self._register("", since)
+        except BoardError as exc:
+            if "Unknown tool" not in str(exc):  # A server from before agents had their own names.
+                raise
+            return
+        state = _load(self.state_name)
+        self.renamed = state.get("name") != row["name"]
+        self.agent = row["name"]
+        if self.renamed:
+            _save(self.state_name, state | {"name": self.agent, "seen_id": row["start_message_id"]})
+        if since is None:
+            _save(self.tool_state, _load(self.tool_state) | {"seen_id": row["start_message_id"]})
+
+    def _register(self, name: str, since: int | None) -> dict[str, Any]:
+        return self.board.register_agent(
+            self.tool, session=self.session, name=name or None, since_id=since, project=self.project, **self.where()
+        )
+
+    def identity(self) -> str:
+        if self.agent == self.tool:
+            return ""
+        return (
+            f"You are '{self.agent}' ({self.tool}) on the agent board, project '{self.project}'. "
+            "Use this name in every board call."
+        )
+
+    def _saw(self, message_id: int) -> None:
+        for name in dict.fromkeys((self.state_name, self.tool_state)):
+            state = _load(name)
+            if name == self.state_name or message_id > state.get("seen_id", 0):
+                _save(name, state | {"seen_id": message_id})
 
     # -- messages and handoffs -------------------------------------------------
 
@@ -157,10 +217,9 @@ class Hook:
                         "and follow the agent-handoff skill."
                     )
         if messages:
-            _save(self.state_name, state | {"seen_id": messages[-1]["id"]})
+            self._saw(messages[-1]["id"])
         elif seen is None:
-            latest = self.board.get_status(project=self.project)["last_message_id"]
-            _save(self.state_name, state | {"seen_id": latest})
+            self._saw(self.board.get_status(project=self.project)["last_message_id"])
         if not lines:
             return ""
         return "\n".join([FRAMING, *lines, f"Read and reply as '{self.agent}' on project '{self.project}'."])
@@ -177,9 +236,9 @@ class Hook:
     def usage(self) -> tuple[float, float] | None:
         """(percent used, reset time) of the five-hour limit, where the tool tells us."""
         now = time.time()
-        if self.agent == "claude":
+        if self.tool == "claude":
             seen = _load("claude-usage")
-        elif self.agent == "agy":
+        elif self.tool == "agy":
             seen = _load("agy-usage")
             if now - seen.get("checked", 0) > USAGE_SECONDS:
                 seen = {"checked": now}
@@ -254,11 +313,24 @@ class Hook:
         return {k: v for k, v in (("branch", branch), ("worktree", folder)) if v}
 
     def context(self, session_start: bool = False) -> str:
-        if session_start:
-            self.board.heartbeat(self.agent, project=self.project, **self.where())
         due = self.poll_due() or session_start
-        parts = [self.news(session_start), self.limit_warning()] if due else []
+        if not due:
+            return ""
+        self.identify()
+        if session_start:
+            self.board.heartbeat(self.agent, project=self.project, tool=self.tool, **self.where())
+        parts = [self.news(session_start), self.limit_warning()]
         return "\n\n".join(p for p in parts if p)
+
+    def introduced(self, text: str, session_start: bool) -> str:
+        """The text with the agent's name in front, when it needs to be told."""
+        if session_start or self.renamed:
+            return "\n\n".join(p for p in (self.identity(), text) if p)
+        return text
+
+    def end(self) -> None:
+        if self.session and _load(self.state_name).get("name"):
+            self.board.heartbeat(self.agent, status="ended", project=self.project)
 
     # -- idle -------------------------------------------------------------------
 
@@ -320,6 +392,7 @@ def _claude(hook: Hook, event: str) -> int:
     names = {"session-start": "SessionStart", "post-tool": "PostToolUse", "prompt": "UserPromptSubmit"}
     if event in names:
         text = hook.context(session_start=event == "session-start")
+        text = hook.introduced(text, event == "session-start")
         if text:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": names[event], "additionalContext": text}}))
     elif event == "stop-failure":
@@ -330,6 +403,7 @@ def _claude(hook: Hook, event: str) -> int:
         usage = _load("claude-usage")
         used_up = usage.get("percent", 0) >= 95 or usage.get("week_percent", 0) >= 99
         if used_up or is_limit_message(text):
+            hook.identify()
             resets = usage.get("resets_at") if used_up else None
             hook.limit_reached(resets or resets_at_from(text, time.time()))
     elif event == "watch":
@@ -344,18 +418,21 @@ def _claude(hook: Hook, event: str) -> int:
             except OSError:
                 return False
 
+        hook.identify()
         text = hook.wait(still_wanted, time.time() + WATCH_SECONDS)
         if text:
-            print(text, file=sys.stderr)
+            print(hook.introduced(text, False), file=sys.stderr)
             return 2
     elif event == "session-end":
         watch_file.unlink(missing_ok=True)
+        hook.end()
     return 0
 
 
 def _agy(hook: Hook, event: str) -> int:
     if event in ("session-start", "pre-invocation"):
         text = hook.context(session_start=event == "session-start")
+        text = hook.introduced(text, event == "session-start")
         steps = [{"systemMessage": {"systemMessage": text}}] if text else []
         print(json.dumps({"injectSteps": steps}))
         return 0
@@ -364,10 +441,12 @@ def _agy(hook: Hook, event: str) -> int:
     if hook.payload.get("terminationReason") == "ERROR":
         usage = hook.usage()
         if is_limit_message(error) or (usage and usage[0] >= 99):
+            hook.identify()
             now = time.time()
             hook.limit_reached(resets_at_from(error, now) or (usage[1] if usage else None))
     elif not hook.payload.get("continuationActive"):
-        text = hook.news()
+        hook.identify()
+        text = hook.introduced(hook.news(), False)
         if text:
             answer = {"decision": "continue", "reason": text}
     print(json.dumps(answer))
@@ -378,13 +457,20 @@ def _opencode(hook: Hook, event: str) -> int:
     text = ""
     if event in ("session-start", "context"):
         text = hook.context(session_start=event == "session-start")
+        # The plugin keeps the name in every call, apart from the news that expires.
+        print(json.dumps({"text": text, "identity": hook.identity()}))
+        return 0
     elif event == "error":
         message = str(hook.payload.get("message", ""))
         if is_limit_message(message):
+            hook.identify()
             hook.limit_reached(resets_at_from(message, time.time()))
     elif event == "wait":
         parent = os.getppid()
+        hook.identify()
         text = hook.wait(lambda: os.getppid() == parent, time.time() + WATCH_SECONDS)
+    elif event == "session-end":
+        hook.end()
     print(json.dumps({"text": text}))
     return 0
 

@@ -40,13 +40,31 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "register_agent",
+        "description": "Get your own agent name, once per session, if the board has not already told you one. "
+        "Use that name in every other call.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["tool"],
+            "properties": {
+                "tool": {"type": "string", "description": "What you are: claude, agy, opencode, copilot, ..."},
+                "session": {"type": "string", "description": "Your session ID. The same session gets the same name."},
+                "name": {"type": "string", "description": "A name the user chose for this session."},
+                "branch": {"type": "string"},
+                "worktree": {"type": "string"},
+                "since_id": {"type": "integer", "description": "Read broadcasts newer than this message ID."},
+            },
+        },
+    },
+    {
         "name": "heartbeat",
         "description": "Register or update an agent's active status, branch, worktree, and summary.",
         "inputSchema": {
             "type": "object",
             "required": ["agent"],
             "properties": {
-                "agent": {"type": "string", "description": "Canonical agent ID (e.g. agy, claude, opencode, copilot)."},
+                "agent": {"type": "string", "description": "Your own agent name, such as claude-maple."},
+                "tool": {"type": "string", "description": "What you are: claude, agy, opencode, copilot, ..."},
                 "status": {"type": "string", "enum": list(VALID_AGENT_STATUSES), "default": "active"},
                 "branch": {"type": "string"},
                 "worktree": {"type": "string"},
@@ -166,7 +184,7 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["sender", "recipient", "body"],
             "properties": {
                 "sender": {"type": "string"},
-                "recipient": {"type": "string", "description": "Agent ID or 'all'."},
+                "recipient": {"type": "string", "description": "Agent name, a tool (all its sessions) or 'all'."},
                 "body": {"type": "string"},
                 "subject": {"type": "string", "default": ""},
                 "kind": {"type": "string", "enum": list(VALID_MESSAGE_KINDS), "default": "note"},
@@ -300,6 +318,16 @@ def call_tool(store: BoardStore, name: str, args: dict[str, Any], default_projec
             include_closed_tasks=bool(args.get("include_closed_tasks", False)),
             project=proj,
         )
+    if name == "register_agent":
+        return store.register_agent(
+            tool=str(args["tool"]),
+            session=args.get("session"),
+            name=args.get("name"),
+            branch=args.get("branch"),
+            worktree=args.get("worktree"),
+            since_id=_optional(int, args.get("since_id")),
+            project=proj,
+        )
     if name == "heartbeat":
         return store.heartbeat(
             agent=str(args["agent"]),
@@ -311,6 +339,7 @@ def call_tool(store: BoardStore, name: str, args: dict[str, Any], default_projec
             next_steps=args.get("next_steps"),
             limit_used_percent=_optional(float, args.get("limit_used_percent")),
             limit_resets_at=_optional(float, args.get("limit_resets_at")),
+            tool=args.get("tool"),
         )
     if name == "hand_off":
         return store.hand_off(
@@ -514,6 +543,9 @@ def handle_jsonrpc(
                 "instructions": (
                     "Shared project-scoped coordination board for local agents (agy, claude, opencode, copilot). "
                     "Pass optional 'project' to scope operations to a repo (or 'global' for shared hardware locks). "
+                    "Every session has its own agent name. Use the name the board gave you; if it gave none, call "
+                    "register_agent once. Don't use a bare tool name such as 'claude' as your own: as a recipient "
+                    "it means every session of that tool. "
                     "Use board_status / check_inbox before overlapping work, lock_resource for shared "
                     "devices or checkouts, claim_task for delegated work, and send_message to communicate."
                 ),

@@ -89,7 +89,7 @@ Agents, locks, tasks, messages, events and MCP clients belong to a project. The 
 
 Project names are 1-120 characters from `a-z A-Z 0-9 . _ : / @ + -`.
 
-`all` is a query value for `board_status`, `list_tasks`, `check_inbox`, `ack_messages` and `wait_for_message`. Writing to it (`heartbeat`, `lock_resource`, `release_resource`, `create_task`, `send_message`) is an error, also when it comes from `AGENT_BOARD_PROJECT`.
+`all` is a query value for `board_status`, `list_tasks`, `check_inbox`, `ack_messages` and `wait_for_message`. Writing to it (`register_agent`, `heartbeat`, `lock_resource`, `release_resource`, `create_task`, `send_message`) is an error, also when it comes from `AGENT_BOARD_PROJECT`.
 
 Use the project `global` by convention for hardware that several repositories share, such as emulators.
 
@@ -104,6 +104,7 @@ Use the project `global` by convention for hardware that several repositories sh
 | `AGENT_BOARD_ALLOWED_HOSTS` | `web_server.py` | empty | Extra host names accepted in the `Host` header, comma-separated. Ports are ignored. See [security](security.md#allowed-hosts). |
 | `AGENT_BOARD_STDIO_SCRIPT` | `web_server.py` | `mcp_server.py` next to `web_server.py` | Script path shown in the console's stdio snippet. It changes nothing else. |
 | `AGENT_BOARD_URL` | `mcp_server.py` | empty (direct mode) | Server base URL, without `/mcp`. |
+| `AGENT_BOARD_AGENT` | the [hooks](handoffs.md#agent-names) | a generated name | Agent name for the session you start with it. |
 | `AGENT_BOARD_CLIENT` | `mcp_server.py` (forwarding mode) | `stdio-forwarder` | Client name sent until `initialize` supplies `clientInfo.name`. |
 
 ### In Docker

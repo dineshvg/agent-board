@@ -40,6 +40,7 @@ def _print_status(status: dict) -> None:
         stale_tag = " [STALE]" if a["stale"] else ""
         unread_tag = f" [unread: {a['unread_messages']}]" if a["unread_messages"] else ""
         proj_tag = f"[{a['project']}] " if status["project"] == "all" else ""
+        tool = f" [{a['tool']}]" if a.get("tool") and a["tool"] != a["name"] else ""
         meta = []
         if a["branch"]:
             meta.append(f"branch={a['branch']}")
@@ -48,7 +49,7 @@ def _print_status(status: dict) -> None:
         meta_str = f" ({', '.join(meta)})" if meta else ""
         summary = f" — {a['summary']}" if a["summary"] else ""
         limit = f" [limit resets {a['limit_resets_iso']}]" if a.get("limit_resets_iso") else ""
-        print(f"  - {proj_tag}{a['name']}: {a['status']} ({a['age_minutes']}m ago){stale_tag}{limit}{unread_tag}{meta_str}{summary}")
+        print(f"  - {proj_tag}{a['name']}{tool}: {a['status']} ({a['age_minutes']}m ago){stale_tag}{limit}{unread_tag}{meta_str}{summary}")
 
     locks = status["locks"]
     print(f"\nLocks ({len(locks)}):")
@@ -99,8 +100,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--all-tasks", action="store_true")
     sp.add_argument("--json", action="store_true")
 
+    sp = sub.add_parser("register", help="Get your own agent name")
+    sp.add_argument("--tool", required=True, help="claude, agy, opencode, ...")
+    sp.add_argument("--name", default=None, help="Choose the name yourself")
+    sp.add_argument("--session", default=None, help="The same session gets the same name again")
+    sp.add_argument("--json", action="store_true")
+
     sp = sub.add_parser("heartbeat", help="Register or update an agent's status")
     sp.add_argument("--agent", required=True)
+    sp.add_argument("--tool", default=None, help="claude, agy, opencode, ...")
     sp.add_argument("--status", choices=VALID_AGENT_STATUSES, default="active")
     sp.add_argument("--branch", default=None)
     sp.add_argument("--worktree", default=None)
@@ -216,10 +224,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "status":
             data = store.get_status(stale_minutes=args.stale_minutes, include_closed_tasks=args.all_tasks, project=proj)
             _print_json(data) if args.json else _print_status(data)
+        elif args.cmd == "register":
+            data = store.register_agent(args.tool, session=args.session, name=args.name, project=proj)
+            _print_json(data) if args.json else print(f"You are {data['name']} ({data['tool']}) in {data['project']}")
         elif args.cmd == "heartbeat":
             data = store.heartbeat(
                 args.agent, args.status, args.branch, args.worktree, args.summary,
-                project=proj, next_steps=args.next_steps,
+                project=proj, next_steps=args.next_steps, tool=args.tool,
             )
             _print_json(data) if args.json else print(f"Updated {data['name']} ({data['status']}) in {data['project']} at {data['updated_iso']}")
         elif args.cmd == "handoff":
