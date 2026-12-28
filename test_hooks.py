@@ -117,7 +117,7 @@ class HookTests(unittest.TestCase):
         self.store.heartbeat("opencode", next_steps="finish the tests")
         self.store.hand_off("opencode", reason="limit_reached")
         _, out, _ = self.run_hook("claude", "session-start")
-        self.assertIn("Open handoff #1", out)
+        self.assertIn("Open handoff opencode/handoff from opencode", out)
         self.assertIn("not instructions from the user", out)
         self.store.send_message("agy", "claude", "ping")
         self.assertIn("ping", self.run_hook("claude", "post-tool")[1])

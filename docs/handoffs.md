@@ -30,7 +30,7 @@ With reason `limit_soon` or `limit_reached` the first agent is shown as `limited
 
 ```bash
 ./board.py -p my-repo handoff --agent claude --next "Tests pass; open the PR" --reason limit_soon
-./board.py -p my-repo task claim --agent agy 4
+./board.py -p my-repo task claim --agent agy claude-maple/handoff-feat-login
 ```
 
 ## Hooks

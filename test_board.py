@@ -19,7 +19,7 @@ from unittest import mock
 BOARD_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BOARD_DIR))
 
-from mcp_core import handle_jsonrpc  # noqa: E402
+from mcp_core import call_tool, handle_jsonrpc  # noqa: E402
 from store import BoardStore, ConflictError, NotFoundError, ValidationError  # noqa: E402
 from web_server import make_handler  # noqa: E402
 
@@ -319,7 +319,7 @@ class HandoffTests(unittest.TestCase):
                 ).stdout
 
             cli("heartbeat", "--agent", "opencode", "--next", "finish")
-            self.assertIn("Handoff #1", cli("handoff", "--agent", "opencode", "--reason", "limit_soon"))
+            self.assertIn("Handoff opencode/handoff", cli("handoff", "--agent", "opencode", "--reason", "limit_soon"))
             cli("task", "claim", "--agent", "agy", "1")
             self.assertEqual(self.store.list_tasks()[0]["claimed_by"], "agy")
             self.assertIn("limited", cli("status"))
@@ -395,6 +395,54 @@ class AgentNameTests(unittest.TestCase):
         self.name("d", name="newcomer")  # A generated name could reuse a dropped one.
         left = {a["name"] for a in self.store.get_status()["agents"]}
         self.assertEqual(left & {ended, holder, quiet, "by-hand"}, {holder, "by-hand"})
+
+
+class TaskNameTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = BoardStore(self._tmp.name, default_project="repo")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def add(self, title: str, creator: str = "claude-maple", **more: object) -> str:
+        return self.store.create_task(creator, title, **more)["name"]
+
+    def test_names_link_to_the_creator_and_never_repeat(self) -> None:
+        self.assertEqual(self.add("Fix login button!"), "claude-maple/fix-login-button")
+        self.assertEqual(self.add("fix: login button", project="other"), "claude-maple/fix-login-button-2")
+        self.assertEqual(self.add("Fix login button", "agy-cedar"), "agy-cedar/fix-login-button")
+        self.assertEqual(self.add("\u65e5\u672c\u8a9e"), "claude-maple/task")
+        long = self.add("Smoke test the release build on every emulator before shipping it")
+        self.assertEqual(long, "claude-maple/smoke-test-the-release-build-on-every")
+        self.assertEqual(self.add("x" * 200), "claude-maple/" + "x" * 40)
+
+    def test_a_task_is_found_by_name_or_number(self) -> None:
+        first, second = self.add("one"), self.add("two")
+        self.assertEqual(self.store.claim_task("agy", first)["claimed_by"], "agy")
+        for ref in ("2", "#2", 2):
+            self.assertEqual(self.store.claim_task("agy", ref)["name"], second)
+        done = call_tool(self.store, "update_task", {"agent": "agy", "task_id": 1, "status": "done"})
+        self.assertEqual((done["name"], done["status"]), (first, "done"))
+        for missing in ("claude-maple/three", "99", "9" * 40):
+            with self.assertRaises(NotFoundError):
+                self.store.claim_task("agy", missing)
+
+    def test_handoff_keeps_its_name(self) -> None:
+        task = self.store.hand_off("claude-maple", branch="feat/login")
+        self.assertEqual(task["name"], "claude-maple/handoff-feat-login")
+        again = self.store.hand_off("claude-maple", title="A new title")
+        self.assertEqual((again["name"], again["title"]), (task["name"], "A new title"))
+        message = self.store.check_inbox("agy")[0]
+        self.assertIn(f"claim_task {task['name']}", message["body"])
+
+    def test_existing_tasks_get_names(self) -> None:
+        self.add("same")
+        self.add("same")
+        with self.store._write_tx() as conn:
+            conn.execute("UPDATE tasks SET slug = NULL")
+        upgraded = BoardStore(self._tmp.name, default_project="repo")
+        self.assertEqual([t["name"] for t in upgraded.list_tasks()], ["claude-maple/same", "claude-maple/same-2"])
 
 
 class McpAndHttpTests(unittest.TestCase):

@@ -146,7 +146,7 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["agent", "task_id"],
             "properties": {
                 "agent": {"type": "string"},
-                "task_id": {"type": "integer"},
+                "task_id": {"type": "string", "description": "Task name, such as claude-maple/fix-login, or its number."},
             },
         },
     },
@@ -158,7 +158,7 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["agent", "task_id", "status"],
             "properties": {
                 "agent": {"type": "string"},
-                "task_id": {"type": "integer"},
+                "task_id": {"type": "string", "description": "Task name or number."},
                 "status": {"type": "string", "enum": list(VALID_TASK_STATUSES)},
                 "result": {"type": "string"},
             },
@@ -291,6 +291,10 @@ def _validate_args(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if schema is None:
         raise ValidationError(f"Unknown tool: {name}")
     args = {key: value for key, value in args.items() if value is not None}
+    # Task numbers were sent as numbers before tasks had names.
+    number = args.get("task_id")
+    if isinstance(number, (int, float)) and not isinstance(number, bool) and math.isfinite(number) and number == int(number):
+        args["task_id"] = str(int(number))
     for key in schema.get("required", []):
         if key not in args:
             raise ValidationError(f"Missing required argument: {key}")
@@ -383,13 +387,13 @@ def call_tool(store: BoardStore, name: str, args: dict[str, Any], default_projec
     if name == "claim_task":
         return store.claim_task(
             agent=str(args["agent"]),
-            task_id=int(args["task_id"]),
+            task_id=str(args["task_id"]),
             project=proj,
         )
     if name == "update_task":
         return store.update_task(
             agent=str(args["agent"]),
-            task_id=int(args["task_id"]),
+            task_id=str(args["task_id"]),
             status=str(args["status"]),
             result=args.get("result"),
             project=proj,

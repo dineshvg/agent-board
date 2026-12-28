@@ -115,8 +115,8 @@ AGENT_BOARD_AGENT=reviewer claude
 
 # Shared task queue
 ./board.py -p my-repo task add --from claude --to agy "Smoke-test release APK" --files app/build.gradle.kts
-./board.py -p my-repo task claim --agent agy 1
-./board.py -p my-repo task update --agent agy 1 --status done --result "Passed"
+./board.py -p my-repo task claim --agent agy claude-maple/smoke-test-release-apk
+./board.py -p my-repo task update --agent agy claude-maple/smoke-test-release-apk --status done --result "Passed"
 
 # Messaging
 ./board.py -p my-repo post --from agy --to all --kind note "Board is live"

@@ -1424,7 +1424,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       const list = tasks.filter(t =>
         (!names || names.has(t.claimed_by) || names.has(t.assigned_to) || names.has(t.created_by)
           || (picked && t.assigned_to === picked.tool))
-        && matchesSearch(t.id, t.title, t.details, t.status, t.kind, t.branch, t.claimed_by, t.assigned_to, t.files.join(" "))
+        && matchesSearch(t.id, t.name, t.title, t.details, t.status, t.kind, t.branch, t.claimed_by, t.assigned_to, t.files.join(" "))
       );
       const rows = list.map(t => {
         const cls = t.status === "done" ? "ok" : (t.status === "blocked" ? "err" : (t.status === "claimed" ? "warn" : ""));
@@ -1436,7 +1436,7 @@ DASHBOARD_HTML = r"""<!doctype html>
             onclick: async () => {
               try {
                 await api(`/api/tasks/${t.id}/claim`, { method: "POST", body: JSON.stringify({ agent: "human" }) });
-                toast(`Claimed task #${t.id}`); refresh();
+                toast(`Claimed ${t.name}`); refresh();
               } catch (e) { toast(e.message); }
             },
           }));
@@ -1447,7 +1447,7 @@ DASHBOARD_HTML = r"""<!doctype html>
             onclick: async () => {
               try {
                 await api(`/api/tasks/${t.id}/update`, { method: "POST", body: JSON.stringify({ agent: "human", status: "done" }) });
-                toast(`Marked task #${t.id} done`); refresh();
+                toast(`Marked ${t.name} done`); refresh();
               } catch (e) { toast(e.message); }
             },
           }));
@@ -1457,13 +1457,13 @@ DASHBOARD_HTML = r"""<!doctype html>
             onclick: async () => {
               try {
                 await api(`/api/tasks/${t.id}/update`, { method: "POST", body: JSON.stringify({ agent: "human", status: "open" }) });
-                toast(`Reopened task #${t.id}`); refresh();
+                toast(`Reopened ${t.name}`); refresh();
               } catch (e) { toast(e.message); }
             },
           }));
         }
         return el("tr", {},
-          el("td", { class: "mono muted", text: `#${t.id}` }),
+          el("td", { class: "mono", title: `#${t.id}`, text: t.name }),
           el("td", {},
             currentProject === "all" ? el("span", { class: "pill primary", style: "margin-right:6px;", text: t.project }) : null,
             t.kind === "handoff" ? el("span", { class: "pill warn", style: "margin-right:6px;", text: `handoff from ${t.handoff_from}` }) : null,
@@ -1480,7 +1480,7 @@ DASHBOARD_HTML = r"""<!doctype html>
           el("td", {}, el("div", { class: "chip-row" }, ...actions)),
         );
       });
-      mountTable("tasks-table", ["ID", "Task", "Status", "Owner", "Result", "Updated", "Actions"], rows, "No tasks match the current filter.");
+      mountTable("tasks-table", ["Name", "Task", "Status", "Owner", "Result", "Updated", "Actions"], rows, "No tasks match the current filter.");
     }
 
     function renderMessages(messages, targetId, compact = false) {

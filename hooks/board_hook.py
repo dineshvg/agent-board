@@ -211,9 +211,10 @@ class Hook:
         if session_start:
             for task in self.board.list_tasks(status="open", project=self.project):
                 if task["kind"] == "handoff" and task["handoff_from"] != self.agent:
+                    ref = task.get("name") or task["id"]
                     lines.append(
-                        f"Open handoff #{task['id']} from {task['handoff_from']}: {task['title']}. "
-                        f"Next steps: {task['details'][:600]} To take it, claim_task {task['id']} "
+                        f"Open handoff {ref} from {task['handoff_from']}: {task['title']}. "
+                        f"Next steps: {task['details'][:600]} To take it, claim_task {ref} "
                         "and follow the agent-handoff skill."
                     )
         if messages:
