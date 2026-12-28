@@ -19,9 +19,17 @@ from unittest import mock
 BOARD_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BOARD_DIR))
 
+# A token or token file of the person running the tests must not change the results.
+_HOME = tempfile.TemporaryDirectory()
+os.environ["AGENT_BOARD_HOME"] = _HOME.name
+os.environ.pop("AGENT_BOARD_TOKEN", None)
+
 from mcp_core import call_tool, handle_jsonrpc  # noqa: E402
 from store import BoardStore, ConflictError, NotFoundError, ValidationError  # noqa: E402
+from remote import RemoteBoard, board_token  # noqa: E402
 from web_server import make_handler  # noqa: E402
+
+TOKEN = "test-token-0123456789"
 
 
 class BoardStoreTests(unittest.TestCase):
@@ -588,6 +596,30 @@ class McpAndHttpTests(unittest.TestCase):
         self.assertEqual(status("/api/messages", {**as_json, "Origin": self.base_url}, body), 201)
         self.assertEqual(status("/api/status", {"Host": f"localhost:{self.port}"}), 200)
 
+    def test_the_console_is_allowed_when_its_origin_lost_the_port(self) -> None:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.store))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        def status(**headers: str) -> int:
+            url = f"http://127.0.0.1:{server.server_address[1]}/api/projects"
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=headers)) as resp:
+                    return resp.status
+            except urllib.error.HTTPError as exc:
+                return exc.code
+
+        try:
+            stripped = {"Origin": "http://127.0.0.1"}
+            self.assertEqual(status(**stripped, **{"Sec-Fetch-Site": "same-origin"}), 200)
+            for site in ("same-site", "cross-site"):
+                self.assertEqual(status(**stripped, **{"Sec-Fetch-Site": site}), 403)
+            self.assertEqual(status(**stripped), 403)
+            rebound = {"Host": "evil.example", "Sec-Fetch-Site": "same-origin"}
+            self.assertEqual(status(**rebound), 403)
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_cli_smoke(self) -> None:
         env = os.environ.copy()
         env["AGENT_BOARD_DIR"] = self._tmp.name
@@ -775,6 +807,181 @@ class InputHandlingTests(unittest.TestCase):
         out = self._stdio([claim(project="p1")], AGENT_BOARD_PROJECT="p2")
         self.assertFalse(out[0]["result"]["isError"])
 
+
+
+class AccessTokenTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name)
+        self.home = base / "home"
+        self.store = BoardStore(base / "board", default_project="repo")
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.store, token=TOKEN))
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.env = mock.patch.dict(os.environ, {"AGENT_BOARD_HOME": str(self.home)})
+        self.env.start()
+
+    def tearDown(self) -> None:
+        self.env.stop()
+        self.server.shutdown()
+        self.server.server_close()
+        self._tmp.cleanup()
+
+    def request(self, path: str, body: object = None, **headers: str) -> tuple[int, str, str]:
+        if body is not None:
+            headers.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(
+            self.url + path, data=None if body is None else json.dumps(body).encode(), headers=headers
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.read().decode(), resp.headers.get("Set-Cookie", "")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode(), ""
+
+    def write_token(self, token: str = TOKEN) -> None:
+        self.home.mkdir(exist_ok=True)
+        (self.home / "token").write_text(token + "\n")
+
+    def cli(self, *args: str, **env: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(BOARD_DIR / "board.py"), *args],
+            env={**os.environ, "AGENT_BOARD_URL": self.url, **env}, capture_output=True, text=True, timeout=30,
+        )
+
+    def test_requests_need_the_token(self) -> None:
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        for headers in ({}, {"Authorization": "Bearer wrong-token-0123456789"}, {"Authorization": TOKEN},
+                        {"Cookie": "agent_board_session=wrong"}, {"Cookie": f"agent_board_session={TOKEN}"}):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.request("/api/status", **headers)[0], 401)
+                self.assertEqual(self.request("/api/messages", **headers)[0], 401)
+                self.assertEqual(self.request("/mcp", call, **headers)[0], 401)
+                post = {"sender": "a", "recipient": "all", "body": "x"}
+                self.assertEqual(self.request("/api/messages", post, **headers)[0], 401)
+        self.assertEqual(self.store.list_messages(), [])
+        bearer = {"Authorization": f"Bearer {TOKEN}"}
+        self.assertEqual(self.request("/api/status", **bearer)[0], 200)
+        self.assertEqual(self.request("/mcp", call, **bearer)[0], 200)
+        info = json.loads(self.request("/api/mcp", **bearer)[1])
+        self.assertTrue(info["server"]["auth"])
+        self.assertNotIn(TOKEN, json.dumps(info))
+
+    def test_health_stays_open_and_says_nothing(self) -> None:
+        code, body, _ = self.request("/api/health")
+        self.assertEqual((code, json.loads(body)), (200, {"ok": True}))
+
+    def test_login_gives_a_cookie_and_logout_clears_it(self) -> None:
+        code, page, _ = self.request("/")
+        self.assertEqual(code, 200)
+        self.assertNotIn('id="agents-table"', page)
+        self.assertNotIn(TOKEN, page)
+        code, _, cookie = self.request("/login", {"token": "wrong-token-0123456789"})
+        self.assertEqual((code, cookie), (401, ""))
+        code, _, cookie = self.request("/login", {"token": TOKEN})
+        self.assertEqual(code, 200)
+        for part in ("agent_board_session=", "HttpOnly", "SameSite=Strict"):
+            self.assertIn(part, cookie)
+        self.assertNotIn(TOKEN, cookie)
+        session = {"Cookie": cookie.split(";", 1)[0]}
+        self.assertIn('id="agents-table"', self.request("/", **session)[1])
+        self.assertEqual(self.request("/api/status", **session)[0], 200)
+        # A cookie does not get another site past the Origin check.
+        foreign = session | {"Origin": "http://127.0.0.1:1"}
+        self.assertEqual(self.request("/api/messages", {"sender": "a", "recipient": "all", "body": "x"}, **foreign)[0], 403)
+        code, _, cleared = self.request("/logout", {}, **session)
+        self.assertEqual(code, 200)
+        self.assertIn("Max-Age=0", cleared)
+
+    def test_console_password(self) -> None:
+        url = self.url
+
+        def post(path: str, body: dict, **headers: str) -> tuple[int, str]:
+            request = urllib.request.Request(
+                url + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json", **headers}
+            )
+            try:
+                with urllib.request.urlopen(request) as resp:
+                    return resp.status, resp.headers.get("Set-Cookie", "").split(";")[0]
+            except urllib.error.HTTPError as exc:
+                return exc.code, ""
+
+        bearer = {"Authorization": f"Bearer {TOKEN}"}
+        self.assertEqual(post("/password", {"password": "maple-otter-reef"})[0], 401)
+        self.assertEqual(post("/password", {"password": "short"}, **bearer)[0], 400)
+        old = post("/login", {"token": TOKEN})[1]
+        code, cookie = post("/password", {"password": "maple-otter-reef"}, **bearer)
+        self.assertEqual(code, 200)
+        stored = (self.store.board_dir / "console_password").read_text()
+        self.assertNotIn("maple-otter-reef", stored)
+        self.assertEqual(post("/logout", {}, Cookie=old)[0], 200)
+        self.assertEqual(post("/password", {"password": "another-long-one"}, Cookie=old)[0], 401)
+        self.assertNotEqual(cookie, old)
+        self.assertEqual(post("/login", {"token": "maple-otter-reef"})[0], 200)
+        for _ in range(5):
+            self.assertEqual(post("/login", {"token": "wrong"})[0], 401)
+        self.assertEqual(post("/login", {"token": "maple-otter-reef"})[0], 429)
+        self.assertEqual(post("/login", {"token": TOKEN})[0], 200)
+
+    def test_cli_and_forwarder_send_the_token_from_the_file(self) -> None:
+        refused = self.cli("status")
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("token", refused.stderr.lower())
+        self.write_token()
+        self.assertEqual(board_token(), TOKEN)
+        self.assertEqual(self.cli("status").returncode, 0)
+        RemoteBoard(self.url).send_message("agy", "claude", "through the client", project="repo")
+        listed = self.cli("-p", "repo", "messages")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn("through the client", listed.stdout)
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "check_inbox", "arguments": {"agent": "claude", "project": "repo"}}}
+        done = subprocess.run(
+            [sys.executable, str(BOARD_DIR / "mcp_server.py")], input=json.dumps(call) + "\n",
+            env={**os.environ, "AGENT_BOARD_URL": self.url}, capture_output=True, text=True, timeout=30,
+        )
+        self.assertIn("through the client", done.stdout)
+
+    def test_environment_token_wins_over_the_file(self) -> None:
+        self.write_token("another-token-0123456789")
+        self.assertEqual(self.cli("status").returncode, 2)
+        self.assertEqual(self.cli("status", AGENT_BOARD_TOKEN=TOKEN).returncode, 0)
+
+    def test_messages_lists_a_local_board_too(self) -> None:
+        self.store.send_message("agy", "claude", "local one")
+        done = self.cli("--board-dir", str(self.store.board_dir), "-p", "repo", "messages", "--limit", "5")
+        self.assertIn("local one", done.stdout)
+
+    def test_token_new_writes_once_and_never_prints_it(self) -> None:
+        first = self.cli("token", "new")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        path = self.home / "token"
+        token = path.read_text().strip()
+        self.assertGreaterEqual(len(token), 32)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        second = self.cli("token", "new")
+        self.assertEqual(path.read_text().strip(), token)
+        for done in (first, second):
+            self.assertNotIn(token, done.stdout + done.stderr)
+
+    def test_server_refuses_a_short_token_or_an_open_port(self) -> None:
+        with self.assertRaises(ValueError):
+            make_handler(self.store, token="short")
+
+        def start(host: str, **env: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [sys.executable, str(BOARD_DIR / "web_server.py"), "--host", host, "--port", "0",
+                 "--board-dir", str(self.store.board_dir)],
+                env={**os.environ, "AGENT_BOARD_ALLOW_NO_TOKEN": "", **env},
+                capture_output=True, text=True, timeout=3,
+            )
+
+        self.assertEqual(start("127.0.0.1", AGENT_BOARD_TOKEN="short").returncode, 2)
+        self.assertEqual(start("0.0.0.0").returncode, 2)
+        # These two keep running, which is what "allowed" means.
+        for env in ({"AGENT_BOARD_TOKEN": TOKEN}, {"AGENT_BOARD_ALLOW_NO_TOKEN": "1"}):
+            with self.subTest(env=sorted(env)), self.assertRaises(subprocess.TimeoutExpired):
+                start("0.0.0.0", **env)
 
 
 if __name__ == "__main__":

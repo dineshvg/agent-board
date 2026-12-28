@@ -23,7 +23,8 @@ RUN chmod 755 board.py mcp_server.py web_server.py
 ENV AGENT_BOARD_DIR=/data \
     AGENT_BOARD_HOST=0.0.0.0 \
     AGENT_BOARD_PORT=8787 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    AGENT_BOARD_ALLOW_NO_TOKEN=1
 
 USER board
 EXPOSE 8787

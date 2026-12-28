@@ -19,6 +19,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from mcp_core import serve_stdio  # noqa: E402
+from remote import auth_headers  # noqa: E402
 from store import BoardStore  # noqa: E402
 
 
@@ -54,6 +55,7 @@ def _forward_stdio_to_http(base_url: str) -> None:
             "Accept": "application/json",
             "X-MCP-Transport": "stdio",
             "X-MCP-Client": client_hint,
+            **auth_headers(),
         }
         if project_hint:
             headers["X-MCP-Project"] = project_hint

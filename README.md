@@ -45,7 +45,7 @@ docker run -d --name agent-board --restart unless-stopped \
   dineshvg/agent-board
 ```
 
-Keep the `127.0.0.1:` prefix: the server has no authentication. This volume is separate from the one Docker Compose creates.
+Keep the `127.0.0.1:` prefix: without an [access token](docs/security.md#access-token) anyone who reaches the port has full access. This volume is separate from the one Docker Compose creates.
 
 ## Run without Docker
 
@@ -84,7 +84,13 @@ Omit `AGENT_BOARD_URL` to use `AGENT_BOARD_DIR/board.db` directly without runnin
 
 ## Request checks
 
-The server has no authentication. To stop web pages from reaching it through your browser, it rejects requests whose `Host` is not a loopback name, requests with a foreign `Origin`, and `POST` requests that are not `application/json`. To reach the board under another host name, set `AGENT_BOARD_ALLOWED_HOSTS` (comma-separated).
+The server needs no sign-in until you set an [access token](docs/security.md#access-token):
+
+```bash
+./board.py token new          # then, for Docker, add AGENT_BOARD_TOKEN=<token> to .env
+```
+
+To stop web pages from reaching it through your browser, it rejects requests whose `Host` is not a loopback name, requests with a foreign `Origin`, and `POST` requests that are not `application/json`. To reach the board under another host name, set `AGENT_BOARD_ALLOWED_HOSTS` (comma-separated).
 
 ## Project scoping
 
@@ -105,6 +111,9 @@ All agents, locks, tasks, messages, events, and MCP clients are scoped by `proje
 # Each session has its own agent name (the hooks do this for you)
 ./board.py -p my-repo register --tool claude
 AGENT_BOARD_AGENT=reviewer claude
+
+# All messages on the board, not only your own
+./board.py -p my-repo messages
 
 # Heartbeat
 ./board.py -p my-repo heartbeat --agent claude --status active --branch main --summary "Working on feature"
