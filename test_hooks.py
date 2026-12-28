@@ -118,6 +118,18 @@ class HookTests(unittest.TestCase):
         self.assertEqual(self.run_hook("claude", "post-tool")[1], "")
         self.assertEqual([m["subject"] for m in self.store.check_inbox("agy")], ["claude is close to its limit"])
 
+    def test_usage_is_reported_when_it_moved(self) -> None:
+        resets = time.time() + 3600
+
+        def used(percent: float) -> float | None:
+            limits = {"five_hour": {"used_percentage": percent, "resets_at": resets}}
+            self.run_hook("claude", "statusline", rate_limits=limits)
+            self.run_hook("claude", "post-tool")
+            return self.store.get_status()["agents"][0]["limit_used_percent"]
+
+        self.assertEqual([used(20), used(23), used(26)], [20, 20, 26])
+        self.assertEqual(self.store.list_messages(), [])
+
     def test_new_messages_and_open_handoffs_are_delivered_once(self) -> None:
         self.store.heartbeat("opencode", next_steps="finish the tests")
         self.store.hand_off("opencode", reason="limit_reached")

@@ -42,6 +42,8 @@ python3 hooks/install.py            # or: claude, agy, opencode
 python3 hooks/install.py --uninstall
 ```
 
+The console's overview lists the running agents by how much of their allowance is left. Claude Code and Antigravity report theirs through the hooks, in steps of 5%. For the others you only see when the limit is reached. The number is for the account, so two sessions on one account share it.
+
 Run it again after updating this repository. A project takes part only if its main checkout has `.agents/board.json`; its worktrees are included:
 
 ```json

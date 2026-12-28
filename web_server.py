@@ -816,6 +816,14 @@ DASHBOARD_HTML = r"""<!doctype html>
             </section>
           </div>
 
+          <section class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Usage limits</h2>
+              <span class="muted">Most room first</span>
+            </div>
+            <div class="table-wrap" id="ov-usage"></div>
+          </section>
+
           <div class="two-col">
             <section class="panel">
               <div class="panel-header">
@@ -1295,6 +1303,35 @@ DASHBOARD_HTML = r"""<!doctype html>
       return a.status === "active" ? "ok" : "";
     }
 
+    // Who can take the next task: running agents, the one with the most allowance left first.
+    function renderUsage(agents) {
+      const names = filteredNames();
+      const rows = agents
+        .filter(a => a.status !== "ended" && (!names || names.has(a.name)) && matchesSearch(a.project, a.name, a.tool, a.status))
+        .map(a => {
+          const reset = a.limit_resets_iso && new Date(a.limit_resets_iso) <= new Date();
+          const limited = a.status === "limited" && !reset;
+          const used = limited ? 100 : (reset ? 0 : a.limit_used_percent);
+          const known = used !== null && used !== undefined;
+          return { a, reset, limited, used, known, rank: known ? used + (limited ? 1 : 0) : 200 };
+        })
+        .sort((x, y) => x.rank - y.rank || x.a.name.localeCompare(y.a.name))
+        .map(({ a, reset, limited, used, known }) => {
+          const color = used >= 85 ? "var(--err)" : (used >= 70 ? "var(--warn)" : "var(--ok)");
+          const label = limited ? "limit reached" : (reset ? "has reset" : (known ? `${Math.round(used)}% used` : "not reported"));
+          return el("tr", {},
+            el("td", {}, el("strong", { text: a.name }), toolPill(a),
+              currentProject === "all" ? el("span", { class: "pill primary", style: "margin-left:6px;", text: a.project }) : null),
+            el("td", {},
+              el("div", { class: known ? "mono" : "muted", text: label }),
+              known ? el("div", { class: "ttl-bar", style: "width:160px;" },
+                el("div", { class: "ttl-fill", style: `width:${Math.min(100, used)}%; background:${color};` })) : null),
+            el("td", { class: "mono muted", text: a.limit_resets_iso && !reset ? shortTime(a.limit_resets_iso) : "—" }),
+          );
+        });
+      mountTable("ov-usage", ["Agent", "Allowance", "Resets"], rows, "No running agents.");
+    }
+
     function renderAgents(agents, targetId, compact = false) {
       const names = filteredNames();
       const showProj = currentProject === "all";
@@ -1633,6 +1670,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       document.getElementById("kpi-tasks").textContent = openTasks;
       document.getElementById("kpi-tasks-sub").textContent = `${status.tasks.length} shown`;
 
+      renderUsage(status.agents);
       renderAgents(status.agents, "ov-agents", true);
       renderAgents(status.agents, "agents-table", false);
       renderMcp(mcp);
