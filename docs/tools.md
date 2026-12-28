@@ -109,7 +109,7 @@ Registers or updates an agent.
 | --- | --- | --- | --- |
 | `agent` | yes | | |
 | `tool` | no | keeps previous | What the agent is, such as `claude`. |
-| `status` | no | `active` | `active`, `waiting`, `idle`, `limited` or `ended`. Leaving it out sets `active`. |
+| `status` | no | `active` | `active`, `waiting`, `idle`, `limited` or `ended`. Leaving it out sets `active`. `ended` also releases the agent's locks, apart from those in its open handoff. |
 | `branch` | no | keeps previous | |
 | `worktree` | no | keeps previous | |
 | `summary` | no | keeps previous | |

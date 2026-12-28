@@ -605,7 +605,10 @@ class BoardStore:
                 (proj, agent, status, final_branch, final_worktree, final_summary, now, iso,
                  final_next, final_used, final_resets, final_tool),
             )
+            released = self._release_ended(conn, proj, agent) if status == "ended" else []
             row = self._agent_row(conn, proj, agent)
+        for lock in released:
+            self._append_event("lock.release", agent, lock["project"], {"resource": lock["resource"], "reason": "session ended"})
         self._append_event(
             "heartbeat",
             agent,
@@ -613,6 +616,38 @@ class BoardStore:
             {"status": status, "branch": final_branch, "worktree": final_worktree, "summary": final_summary},
         )
         return row
+
+    @staticmethod
+    def _release_ended(conn: sqlite3.Connection, project: str, agent: str) -> list[dict[str, Any]]:
+        """Free the locks of a session that ended, except those waiting in its open handoff."""
+        kept = {
+            (lock["project"], lock["resource"])
+            for row in conn.execute(
+                "SELECT locks_json FROM tasks WHERE kind = 'handoff' AND handoff_from = ? AND status = 'open'", (agent,)
+            )
+            for lock in json.loads(row["locks_json"] or "[]")
+        }
+        scopes = [project]
+        # A name chosen by the user can be in use in another project, and global locks only carry the name.
+        elsewhere = conn.execute(
+            "SELECT 1 FROM agents WHERE name = ? AND project NOT IN (?, ?) AND status != 'ended'",
+            (agent, project, GLOBAL_PROJECT),
+        ).fetchone()
+        if not elsewhere:
+            scopes.append(GLOBAL_PROJECT)
+        released = [
+            dict(row)
+            for scope in dict.fromkeys(scopes)
+            for row in conn.execute(
+                "SELECT project, resource FROM locks WHERE owner = ? AND project = ?", (agent, scope)
+            ).fetchall()
+            if (row["project"], row["resource"]) not in kept
+        ]
+        for lock in released:
+            conn.execute(
+                "DELETE FROM locks WHERE project = ? AND resource = ?", (lock["project"], lock["resource"])
+            )
+        return released
 
     @staticmethod
     def _agent_row(conn: sqlite3.Connection, project: str, name: str) -> dict[str, Any]:

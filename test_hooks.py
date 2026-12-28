@@ -168,6 +168,12 @@ class HookTests(unittest.TestCase):
         status = {a["name"]: a["status"] for a in self.store.get_status()["agents"]}
         self.assertEqual((status[first], status[second]), ("ended", "active"))
 
+    def test_a_closed_session_frees_its_emulator(self) -> None:
+        self.start("s1")
+        self.store.lock_resource(self.names()[0], "emulator-5554")
+        self.run_hook("claude", "session-end", session_id="s1")
+        self.assertEqual(self.store.get_status()["locks"], [])
+
     def test_a_new_session_hears_what_arrived_since_the_last_one(self) -> None:
         self.start("s1")
         self.run_hook("claude", "session-end", session_id="s1")
