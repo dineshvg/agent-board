@@ -109,6 +109,37 @@ class HookTests(unittest.TestCase):
         self.assertEqual(json.loads(out), {"decision": "stop"})
         self.assertEqual(sorted(t["handoff_from"] for t in self.store.list_tasks()), ["agy", "opencode"])
 
+    def test_codex_hears_news_and_hands_over_at_its_limit(self) -> None:
+        _, out, _ = self.run_hook("codex", "session-start", session_id="c1", source="startup")
+        name = self.store.get_status()["agents"][0]["name"]
+        self.assertTrue(name.startswith("codex-"))
+        self.assertIn(f"You are '{name}' (codex)", self.context_of(out))
+        self.store.send_message("agy", name, "ping")
+        # A subagent must not take the message away from its parent.
+        self.assertEqual(self.run_hook("codex", "post-tool", session_id="c1", agent_id="sub")[1], "")
+        self.assertIn("ping", self.context_of(self.run_hook("codex", "post-tool", session_id="c1")[1]))
+        self.assertEqual(json.loads(self.run_hook("codex", "stop", session_id="c1")[1]), {})
+        self.store.send_message("agy", "codex", "one more thing")
+        self.assertEqual(json.loads(self.run_hook("codex", "stop", session_id="c1", stop_hook_active=True)[1]), {})
+        answer = json.loads(self.run_hook("codex", "stop", session_id="c1")[1])
+        self.assertEqual(answer["decision"], "block")
+        self.assertIn("one more thing", answer["reason"])
+
+        self.store.heartbeat(name, next_steps="open the PR")
+        limit = "You've hit your usage limit. Try again later."
+        self.run_hook("codex", "model-request", session_id="c1", status="completed", error=None)
+        self.run_hook("codex", "model-request", session_id="c1", status="failed", error="stream disconnected")
+        self.assertEqual(self.store.list_tasks(), [])
+        for _ in range(2):  # Codex reports every retry.
+            self.run_hook("codex", "model-request", session_id="c1", status="failed", error=limit)
+        self.assertEqual([t["details"] for t in self.store.list_tasks()], ["open the PR"])
+        self.run_hook("codex", "session-end", session_id="c1", reason="other")
+        self.assertEqual({a["name"]: a["status"] for a in self.store.get_status()["agents"]}[name], "ended")
+
+    def test_codex_stop_answers_with_json_when_nothing_applies(self) -> None:
+        (self.repo / ".agents" / "board.json").unlink()
+        self.assertEqual(self.run_hook("codex", "stop")[1].strip(), "{}")
+
     def test_warning_comes_once_and_is_posted(self) -> None:
         now = time.time()
         line = {"model": {"display_name": "Model"}, "rate_limits": {"five_hour": {"used_percentage": 91, "resets_at": now + 600}}}
@@ -248,6 +279,10 @@ class InstallTests(unittest.TestCase):
             home = Path(tmp)
             settings = home / ".claude" / "settings.json"
             settings.parent.mkdir()
+            codex = home / ".codex" / "hooks.json"
+            codex.parent.mkdir()
+            codex_before = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}}
+            codex.write_text(json.dumps(codex_before))
             original = {"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}}
             settings.write_text(json.dumps(original))
             with redirect_stdout(io.StringIO()):
@@ -256,6 +291,9 @@ class InstallTests(unittest.TestCase):
             data = json.loads(settings.read_text())
             self.assertEqual(len(data["hooks"]["Stop"]), 2)
             self.assertIn("statusLine", data)
+            codex_hooks = json.loads(codex.read_text())["hooks"]
+            self.assertEqual((len(codex_hooks["Stop"]), len(codex_hooks["PostModelRequest"])), (2, 1))
+            self.assertLessEqual(codex_hooks["SessionEnd"][0]["hooks"][0]["timeout"], 3)
             self.assertTrue((home / ".agent-board" / "hooks" / "board_hook.py").exists())
             plugin = (home / ".config" / "opencode" / "plugins" / "agent-board.js").read_text()
             self.assertNotIn("__BOARD_HOOK__", plugin)
@@ -267,6 +305,7 @@ class InstallTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 install.main(["--home", tmp, "--uninstall"])
             self.assertEqual(json.loads(settings.read_text()), original)
+            self.assertEqual(json.loads(codex.read_text()), codex_before)
 
 
 if __name__ == "__main__":
