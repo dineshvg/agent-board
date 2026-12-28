@@ -74,7 +74,8 @@ def _print_status(status: dict) -> None:
         owner = t["claimed_by"] or t["assigned_to"] or "unassigned"
         files = f" [files: {', '.join(t['files'])}]" if t["files"] else ""
         res = f" => {t['result']}" if t["result"] else ""
-        print(f"  - {proj_tag}{_task_name(t)} [{t['status']}] ({owner}) {t['title']}{files}{res}")
+        proof = f" [tests {t['proof_status']}]" if t.get("proof") or t["status"] == "done" else ""
+        print(f"  - {proj_tag}{_task_name(t)} [{t['status']}] ({owner}) {t['title']}{files}{res}{proof}")
 
 
 def _print_messages(messages: list[dict]) -> None:
@@ -92,6 +93,16 @@ def _print_messages(messages: list[dict]) -> None:
         print(f"#{m['id']} {proj_tag}[{read_tag}] {m['created_iso']} {m['sender']} -> {m['recipient']} ({m['kind']}){reply}{subj}")
         for line in m["body"].splitlines():
             print(f"  {line}")
+
+
+def _add_proof_args(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument("--commit", default=None, help="Hash of the commit you tested")
+    sp.add_argument("--test-command", default=None, help="The test command you ran on it")
+    sp.add_argument("--exit-code", type=int, default=None, help="What that command returned")
+
+
+def _proof_args(args: argparse.Namespace) -> dict:
+    return {"commit": args.commit, "test_command": args.test_command, "exit_code": args.exit_code}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -130,6 +141,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--title", default=None)
     sp.add_argument("--to", dest="assigned_to", default=None)
     sp.add_argument("--reason", choices=VALID_HANDOFF_REASONS, default="manual")
+    _add_proof_args(sp)
     sp.add_argument("--json", action="store_true")
 
     sp = sub.add_parser("lock", help="Acquire or renew a resource lock")
@@ -167,6 +179,7 @@ def build_parser() -> argparse.ArgumentParser:
     tupd.add_argument("id", help="Task name or number")
     tupd.add_argument("--status", choices=VALID_TASK_STATUSES, required=True)
     tupd.add_argument("--result", default=None)
+    _add_proof_args(tupd)
     tupd.add_argument("--json", action="store_true")
 
     tlist = tsub.add_parser("list", help="List tasks")
@@ -267,7 +280,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "handoff":
             data = store.hand_off(
                 args.agent, next_steps=args.next_steps, title=args.title,
-                assigned_to=args.assigned_to, reason=args.reason, project=proj,
+                assigned_to=args.assigned_to, reason=args.reason, project=proj, **_proof_args(args),
             )
             _print_json(data) if args.json else print(f"Handoff {_task_name(data)} in {data['project']}: {data['title']}")
         elif args.cmd == "lock":
@@ -284,7 +297,9 @@ def main(argv: list[str] | None = None) -> int:
                 data = store.claim_task(args.agent, args.id, project=proj)
                 _print_json(data) if args.json else print(f"Claimed task {_task_name(data)} ({data['project']}) for {data['claimed_by']}")
             elif args.task_cmd == "update":
-                data = store.update_task(args.agent, args.id, args.status, args.result, project=proj)
+                data = store.update_task(
+                    args.agent, args.id, args.status, args.result, project=proj, **_proof_args(args)
+                )
                 _print_json(data) if args.json else print(f"Updated task {_task_name(data)} ({data['project']}) -> {data['status']}")
             elif args.task_cmd == "list":
                 tasks = store.list_tasks(args.status, args.assigned_to, args.all, project=proj)

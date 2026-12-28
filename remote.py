@@ -119,8 +119,10 @@ class RemoteBoard:
         return self.call("claim_task", agent=agent, task_id=task_id, project=project)
 
     def update_task(self, agent: str, task_id: int, status: str, result: str | None = None,
-                    project: str | None = None) -> Any:
-        return self.call("update_task", agent=agent, task_id=task_id, status=status, result=result, project=project)
+                    project: str | None = None, **more: Any) -> Any:
+        return self.call(
+            "update_task", agent=agent, task_id=task_id, status=status, result=result, project=project, **more
+        )
 
     def list_tasks(self, status: str | None = None, assigned_to: str | None = None,
                    include_closed: bool = False, project: str | None = None) -> Any:

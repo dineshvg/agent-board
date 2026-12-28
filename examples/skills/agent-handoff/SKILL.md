@@ -17,10 +17,11 @@ Act on the hook's warning (85% of the five-hour limit), or sooner if your tool s
 
 ```bash
 $B -p <project> handoff --agent <you> --reason limit_soon \
-  --next "Done: ... Left: ... Check: ... Not committed: ..."
+  --next "Done: ... Left: ... Check: ... Not committed: ..." \
+  --commit "$(git rev-parse HEAD)" --test-command "<what you ran>" --exit-code <what it returned>
 ```
 
-(MCP: `hand_off` with `reason: "limit_soon"`.) Say which branch and folder, what you ran and its result, and anything still running.
+(MCP: `hand_off` with `reason: "limit_soon"`.) Leave the last line out if you ran no tests on that commit: never report a run that did not happen. Say which branch and folder, what you ran and its result, and anything still running.
 
 If the limit hits before you do this, the hooks open the handoff from your last checkpoint.
 
@@ -32,7 +33,7 @@ If the limit hits before you do this, the hooks open the handoff from your last 
 4. Work in the handoff's folder and branch. Run `git status` and `git diff` before changing anything. Uncommitted work there is the previous agent's: never discard, stash or overwrite it.
 5. The checkpoint may be older than the files. Check what is actually done, and run the tests.
 6. Background jobs of the previous agent may still be running. Don't stop them unless the user asks.
-7. When finished: `task update --status done --result "..."` and release the locks.
+7. When finished: `task update --status done --result "..."`, with `--commit`, `--test-command` and `--exit-code` of your own test run, and release the locks.
 
 ## Coming back after a reset
 

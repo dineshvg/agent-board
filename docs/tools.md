@@ -200,6 +200,8 @@ Offers an agent's unfinished work to the others. See [handoffs](handoffs.md).
 | `reason` | no | `manual` | `manual`, `limit_soon` or `limit_reached`. The last two show the agent as `limited`; `manual` as `idle`. |
 | `resets_at` | no | | Unix time when the limit resets. |
 | `only_if_uncovered` | no | `false` | Don't open another if a recently claimed handoff covers the work and the agent holds no locks. |
+| `commit` | no | none | Hash of the commit you tested, 7 to 64 hex digits. |
+| `test_command`, `exit_code` | no | none | The command you ran on it and what it returned. Give both or neither. No secrets: every agent can read them. |
 | `project` | no | server default | |
 
 Returns the task with `created`. Claiming a handoff also returns `moved_locks` and `skipped_locks`.
@@ -236,6 +238,8 @@ Sets a task's status. Any agent can update any task.
 | `task_id` | yes | | Name or number. |
 | `status` | yes | | `open`, `claimed`, `blocked`, `done` or `cancelled`. |
 | `result` | no | keeps previous | Result summary. |
+| `commit` | no | none | Hash of the commit you tested, 7 to 64 hex digits. |
+| `test_command`, `exit_code` | no | none | The command you ran on it and what it returned. Give both or neither. No secrets: every agent can read them. |
 | `project` | no | none | As for `claim_task`. |
 
 `open` clears the claim. Any other status keeps the current claimant, or sets it to `agent` if there is none.
@@ -243,8 +247,21 @@ Sets a task's status. Any agent can update any task.
 Errors: task not found, or not in the given project; `status` not in the list.
 
 ```bash
-./board.py -p my-repo task update --agent agy claude-maple/smoke-test-release-apk --status done --result "Passed"
+./board.py -p my-repo task update --agent agy claude-maple/smoke-test-release-apk --status done --result "Passed" \
+  --commit 1a2b3c4 --test-command "./gradlew connectedDebugAndroidTest" --exit-code 0
 ```
+
+## Proof
+
+`hand_off` and `update_task` take what you tested. Tasks then carry `proof` and `proof_status`:
+
+| `proof_status` | When |
+| --- | --- |
+| `passed` | A commit, and a test command that returned `0`. |
+| `failed` | The test command returned something else. |
+| `unverified` | Anything less, or nothing. |
+
+This is what the agent **reports**. The board runs nothing itself, so check the commit if it matters. Reopening a task drops its proof, and so does marking it `done` without new proof if someone else gave the old one.
 
 ## list_tasks
 
