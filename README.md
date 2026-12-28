@@ -53,6 +53,10 @@ Keep the `127.0.0.1:` prefix: the server has no authentication. This volume is s
 python3 web_server.py
 ```
 
+## Set up a project
+
+A project needs an opt-in file and two skills so its agents use the board: see [project setup](docs/project-setup.md) and the [example skills](examples/skills).
+
 ## Connect agents via MCP
 
 ### HTTP MCP (when Docker or `web_server.py` is running)
