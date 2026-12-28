@@ -26,6 +26,10 @@ VALID_MESSAGE_KINDS = ("note", "question", "handoff", "ack", "alert")
 
 DEFAULT_LOCK_TTL_MINUTES = 120
 DEFAULT_STALE_MINUTES = 15
+# The next agent in a queue gets the lock for this long and renews it if it still wants it.
+GRANT_TTL_MINUTES = 10
+QUEUE_SECONDS = 4 * 60 * 60
+BOARD_NAME = "board"  # The sender of the message about it.
 MAX_WAIT_SECONDS = 300
 VALID_HANDOFF_REASONS = ("limit_soon", "limit_reached", "manual")
 # An automatic handoff is not repeated while one claimed within this window covers it.
@@ -224,6 +228,17 @@ class BoardStore:
                     expires_at REAL NOT NULL,
                     expires_iso TEXT NOT NULL,
                     PRIMARY KEY (project, resource)
+                );
+
+                CREATE TABLE IF NOT EXISTS lock_queue (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project TEXT NOT NULL,
+                    resource TEXT NOT NULL,
+                    agent TEXT NOT NULL,
+                    agent_project TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    asked_at REAL NOT NULL,
+                    UNIQUE (project, resource, agent)
                 );
 
                 CREATE TABLE IF NOT EXISTS tasks (
@@ -523,7 +538,37 @@ class BoardStore:
         ).fetchall()
         if rows:
             conn.execute("DELETE FROM locks WHERE expires_at <= ?", (now,))
+        for row in rows:
+            self._grant_next(conn, row["project"], row["resource"], now)
         return [dict(r) for r in rows]
+
+    def _grant_next(self, conn: sqlite3.Connection, project: str, resource: str, now: float) -> None:
+        """Give a lock that was just freed to the first agent in its queue, and tell it."""
+        conn.execute("DELETE FROM lock_queue WHERE asked_at <= ?", (now - QUEUE_SECONDS,))
+        for row in conn.execute(
+            "SELECT * FROM lock_queue WHERE project = ? AND resource = ? ORDER BY id", (project, resource)
+        ).fetchall():
+            conn.execute("DELETE FROM lock_queue WHERE id = ?", (row["id"],))
+            state = conn.execute(
+                "SELECT status FROM agents WHERE project = ? AND name = ?", (row["agent_project"], row["agent"])
+            ).fetchone()
+            if state and state["status"] in ("ended", "limited"):
+                continue
+            iso = _utc_now_iso(now)
+            expires_at = now + GRANT_TTL_MINUTES * 60
+            conn.execute(
+                "INSERT INTO locks (project, resource, owner, reason, created_at, created_iso, expires_at, expires_iso) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (project, resource, row["agent"], row["reason"], now, iso, expires_at, _utc_now_iso(expires_at)),
+            )
+            conn.execute(
+                "INSERT INTO messages (project, sender, recipient, kind, subject, body, created_at, created_iso) "
+                "VALUES (?, ?, ?, 'alert', ?, ?, ?, ?)",
+                (row["agent_project"], BOARD_NAME, row["agent"], f"{resource} is yours",
+                 f"You were next in the queue and now hold {resource} until {_utc_now_iso(expires_at)}. "
+                 "Call lock_resource to keep it longer, or release_resource if you no longer need it.", now, iso),
+            )
+            return
 
     def _touch_agent(
         self,
@@ -655,8 +700,7 @@ class BoardStore:
         )
         return row
 
-    @staticmethod
-    def _release_ended(conn: sqlite3.Connection, project: str, agent: str) -> list[dict[str, Any]]:
+    def _release_ended(self, conn: sqlite3.Connection, project: str, agent: str) -> list[dict[str, Any]]:
         """Free the locks of a session that ended, except those waiting in its open handoff."""
         kept = {
             (lock["project"], lock["resource"])
@@ -681,10 +725,12 @@ class BoardStore:
             ).fetchall()
             if (row["project"], row["resource"]) not in kept
         ]
+        conn.execute("DELETE FROM lock_queue WHERE agent = ? AND agent_project = ?", (agent, project))
         for lock in released:
             conn.execute(
                 "DELETE FROM locks WHERE project = ? AND resource = ?", (lock["project"], lock["resource"])
             )
+            self._grant_next(conn, lock["project"], lock["resource"], time.time())
         return released
 
     @staticmethod
@@ -764,7 +810,7 @@ class BoardStore:
         tool = _validate_identifier(tool, "tool")
         session = _validate_identifier(session, "session") if (session or "").strip() else None
         name = _validate_identifier(name, "name") if (name or "").strip() else None
-        if name and (name in RESERVED_NAMES or name == tool):
+        if name and (name in (*RESERVED_NAMES, BOARD_NAME) or name == tool):
             raise ValidationError(f"'{name}' cannot be an agent name. Pick one that is not a tool, 'all' or 'human'.")
         now = time.time()
         iso = _utc_now_iso(now)
@@ -814,7 +860,9 @@ class BoardStore:
         ttl_minutes: int = DEFAULT_LOCK_TTL_MINUTES,
         force: bool = False,
         project: str | None = None,
+        wait: bool = False,
     ) -> dict[str, Any]:
+        """Take or renew a lock. With wait, a busy one puts the agent in its queue instead of failing."""
         proj = self._resolve_project(project)
         agent = _validate_identifier(agent, "agent")
         resource = _validate_identifier(resource, "resource")
@@ -832,33 +880,55 @@ class BoardStore:
                 "SELECT * FROM locks WHERE project = ? AND resource = ?",
                 (lock_proj, resource),
             ).fetchone()
-            if current and current["owner"] != agent and not force:
+            busy = current is not None and current["owner"] != agent and not force
+            if busy and not wait:
                 rem = max(0, int((current["expires_at"] - now) // 60))
                 raise ConflictError(
                     f"Resource '{resource}' in project '{lock_proj}' is locked by '{current['owner']}' "
                     f"(expires in ~{rem}m at {current['expires_iso']}). Reason: {current['reason']}"
                 )
-            conn.execute(
-                """
-                INSERT INTO locks (project, resource, owner, reason, created_at, created_iso, expires_at, expires_iso)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(project, resource) DO UPDATE SET
-                    owner = excluded.owner,
-                    reason = excluded.reason,
-                    created_at = excluded.created_at,
-                    created_iso = excluded.created_iso,
-                    expires_at = excluded.expires_at,
-                    expires_iso = excluded.expires_iso
-                """,
-                (lock_proj, resource, agent, reason.strip(), now, now_iso, expires_at, exp_iso),
-            )
-            self._touch_agent(conn, proj, agent, now, status="active")
-            result = dict(
-                conn.execute("SELECT * FROM locks WHERE project = ? AND resource = ?", (lock_proj, resource)).fetchone()
-            )
+            if busy:
+                conn.execute(
+                    "INSERT INTO lock_queue (project, resource, agent, agent_project, reason, asked_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(project, resource, agent) DO UPDATE SET "
+                    "agent_project = excluded.agent_project, reason = excluded.reason, asked_at = excluded.asked_at",
+                    (lock_proj, resource, agent, proj, reason.strip(), now),
+                )
+                self._touch_agent(conn, proj, agent, now)
+                queue = self._queue(conn, lock_proj, resource)
+                result = {
+                    "acquired": False, "project": lock_proj, "resource": resource, "owner": current["owner"],
+                    "expires_iso": current["expires_iso"], "position": queue.index(agent) + 1,
+                }
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO locks (project, resource, owner, reason, created_at, created_iso, expires_at, expires_iso)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(project, resource) DO UPDATE SET
+                        owner = excluded.owner,
+                        reason = excluded.reason,
+                        created_at = excluded.created_at,
+                        created_iso = excluded.created_iso,
+                        expires_at = excluded.expires_at,
+                        expires_iso = excluded.expires_iso
+                    """,
+                    (lock_proj, resource, agent, reason.strip(), now, now_iso, expires_at, exp_iso),
+                )
+                conn.execute(
+                    "DELETE FROM lock_queue WHERE project = ? AND resource = ? AND agent = ?",
+                    (lock_proj, resource, agent),
+                )
+                self._touch_agent(conn, proj, agent, now, status="active")
+                result = {"acquired": True} | dict(
+                    conn.execute("SELECT * FROM locks WHERE project = ? AND resource = ?", (lock_proj, resource)).fetchone()
+                )
 
         for item in expired:
             self._append_event("lock.expired", "system", item["project"], item)
+        if busy:
+            self._append_event("lock.queue", agent, lock_proj, {"resource": resource, "position": result["position"]})
+            return result
         self._append_event(
             "lock.acquire",
             agent,
@@ -866,6 +936,16 @@ class BoardStore:
             {"resource": resource, "reason": reason.strip(), "ttl_minutes": ttl_minutes, "expires_iso": exp_iso, "force": force},
         )
         return result
+
+    @staticmethod
+    def _queue(conn: sqlite3.Connection, project: str, resource: str) -> list[str]:
+        return [
+            row["agent"]
+            for row in conn.execute(
+                "SELECT agent FROM lock_queue WHERE project = ? AND resource = ? AND asked_at > ? ORDER BY id",
+                (project, resource, time.time() - QUEUE_SECONDS),
+            )
+        ]
 
     def release_resource(
         self,
@@ -889,11 +969,18 @@ class BoardStore:
                 # Raising rolls the reap back, so the expiry is logged when it is committed.
                 raise NotFoundError(f"Resource '{resource}' is not locked in project '{lock_proj}'.")
             if current["owner"] != agent and not force:
+                left = conn.execute(
+                    "DELETE FROM lock_queue WHERE project = ? AND resource = ? AND agent = ?",
+                    (lock_proj, resource, agent),
+                ).rowcount
+                if left:
+                    return dict(current) | {"left_queue": True}
                 raise ConflictError(
                     f"Resource '{resource}' in project '{lock_proj}' is locked by '{current['owner']}', "
                     f"not '{agent}'. Use force=True to override."
                 )
             conn.execute("DELETE FROM locks WHERE project = ? AND resource = ?", (lock_proj, resource))
+            self._grant_next(conn, lock_proj, resource, now)
             self._touch_agent(conn, proj, agent, now)
             released = dict(current)
 
@@ -1395,6 +1482,16 @@ class BoardStore:
             self._append_event("message.ack", agent, event_proj, {"message_ids": message_ids, "acked": count})
         return count
 
+    def _sweep_locks(self) -> None:
+        now = time.time()
+        with self._read_conn() as conn:
+            if not conn.execute("SELECT 1 FROM locks WHERE expires_at <= ? LIMIT 1", (now,)).fetchone():
+                return
+        with self._write_tx() as conn:
+            expired = self._reap_expired_locks(conn, now)
+        for item in expired:
+            self._append_event("lock.expired", "system", item["project"], item)
+
     def wait_for_message(
         self,
         agent: str,
@@ -1411,6 +1508,8 @@ class BoardStore:
         poll_interval = max(0.1, min(float(poll_interval), 5.0))
         deadline = time.monotonic() + timeout_seconds
         while True:
+            # Agents may all be waiting here, so an expired lock has to move on without any other call.
+            self._sweep_locks()
             msgs = self.check_inbox(
                 agent,
                 unread_only=True,
@@ -1506,6 +1605,7 @@ class BoardStore:
                     "created_iso": r["created_iso"],
                     "expires_iso": r["expires_iso"],
                     "remaining_minutes": round(max(0.0, (r["expires_at"] - now) / 60.0), 1),
+                    "queue": self._queue(conn, r["project"], r["resource"]),
                 }
                 for r in lock_rows
             ]

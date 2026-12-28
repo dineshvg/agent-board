@@ -100,7 +100,8 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "lock_resource",
-        "description": "Atomically acquire or renew a TTL lock on a resource (e.g. emulator-5554, device:pixel-6-pro, checkout:main, path:app/chat/).",
+        "description": "Atomically acquire or renew a TTL lock on a resource (e.g. emulator-5554, device:pixel-6-pro, checkout:main, path:app/chat/). "
+        "If it is busy, wait=true puts you in its queue: check 'acquired' in the result. You get a message when it is yours.",
         "inputSchema": {
             "type": "object",
             "required": ["agent", "resource"],
@@ -110,12 +111,13 @@ TOOLS: list[dict[str, Any]] = [
                 "reason": {"type": "string", "default": ""},
                 "ttl_minutes": {"type": "integer", "default": DEFAULT_LOCK_TTL_MINUTES},
                 "force": {"type": "boolean", "default": False},
+                "wait": {"type": "boolean", "default": False, "description": "Queue for it if another agent holds it."},
             },
         },
     },
     {
         "name": "release_resource",
-        "description": "Release a lock held by this agent.",
+        "description": "Release a lock held by this agent, or leave its queue.",
         "inputSchema": {
             "type": "object",
             "required": ["agent", "resource"],
@@ -376,6 +378,7 @@ def call_tool(store: BoardStore, name: str, args: dict[str, Any], default_projec
             reason=str(args.get("reason", "")),
             ttl_minutes=int(args.get("ttl_minutes", DEFAULT_LOCK_TTL_MINUTES)),
             force=bool(args.get("force", False)),
+            wait=bool(args.get("wait", False)),
             project=proj,
         )
     if name == "release_resource":
