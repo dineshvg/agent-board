@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Connects coding agents' own hooks to the board.
 
-Usage: board_hook.py <claude|agy|opencode|codex> <event>, with the hook's JSON on stdin.
+Usage: board_hook.py <claude|agy|opencode|codex|copilot> <event>, with the hook's JSON on stdin.
 
 Every session gets its own name on the board, such as claude-maple, or the one
 set in AGENT_BOARD_AGENT.
@@ -45,10 +45,12 @@ WATCH_SECONDS = 8 * 60 * 60
 MAX_WAKES_PER_HOUR = 10
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 LIMIT_RE = re.compile(
-    r"(usage|session|weekly|5-hour|five[- ]hour) limit"
+    r"(usage|session|weekly|monthly|5-hour|five[- ]hour)( rate)? limit"
     r"|hit your (\w+ )?limit"
     r"|limit\b[^.]*\bresets\b"
     r"|quota (exceeded|exhausted|reached)"
+    r"|exceeded your [\w ]*allowance"
+    r"|(session|weekly)_rate_limited"
     r"|exhausted your [\w ]*(quota|capacity)",
     re.IGNORECASE,
 )
@@ -138,7 +140,7 @@ class Hook:
         self.cwd = cwd_of(payload)
         self.project = config["project"]
         self.board = RemoteBoard(config["url"], client=f"hook:{tool}", timeout=4.0)
-        self.session = str(payload.get("session_id") or payload.get("conversationId") or "")
+        self.session = str(payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId") or "")
         self.session = _safe(self.session) if self.session else ""
         # What any session of this tool saw last, so that a new one starts from there.
         self.tool_state = _safe(f"{self.project}-{tool}")
@@ -519,10 +521,31 @@ def _codex(hook: Hook, event: str) -> int:
     return 0
 
 
+def _copilot(hook: Hook, event: str) -> int:
+    if event in ("session-start", "post-tool"):
+        text = hook.introduced(hook.context(session_start=event == "session-start"), event == "session-start")
+        if text:
+            print(json.dumps({"additionalContext": text}))
+    elif event == "error":
+        error = hook.payload.get("error")
+        message = str(error.get("message", "") if isinstance(error, dict) else error or "")
+        if is_limit_message(message):
+            hook.identify()
+            hook.limit_reached(resets_at_from(message, time.time()))
+    elif event == "stop" and not hook.payload.get("stop_hook_active"):
+        hook.identify()
+        text = hook.introduced(hook.news(), False)
+        if text:
+            print(json.dumps({"decision": "block", "reason": text}))
+    elif event == "session-end":
+        hook.end()
+    return 0
+
+
 # What each tool expects on stdout when there is nothing to do.
 QUIET = {("agy", "session-start"): '{"injectSteps": []}', ("agy", "pre-invocation"): '{"injectSteps": []}',
          ("agy", "stop"): '{"decision": "stop"}', ("codex", "stop"): "{}"}
-HANDLERS = {"claude": _claude, "agy": _agy, "opencode": _opencode, "codex": _codex}
+HANDLERS = {"claude": _claude, "agy": _agy, "opencode": _opencode, "codex": _codex, "copilot": _copilot}
 
 
 def main(argv: list[str]) -> int:

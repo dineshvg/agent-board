@@ -36,6 +36,11 @@ class DetectionTests(unittest.TestCase):
     def test_used_up_limits_are_told_apart_from_short_pauses(self) -> None:
         self.assertTrue(board_hook.is_limit_message(OPENCODE_ERROR))
         self.assertTrue(board_hook.is_limit_message("You've hit your session limit · resets 3pm"))
+        for copilot in ("Sorry, you've exceeded your weekly rate limit", "You've hit your session rate limit.",
+                        "You have exceeded your premium request allowance.", '{"code": "user_weekly_rate_limited"}',
+                        "You have reached your monthly limit for premium requests."):
+            self.assertTrue(board_hook.is_limit_message(copilot), copilot)
+        self.assertFalse(board_hook.is_limit_message("Sorry, you've hit a rate limit that restricts the number of requests"))
         self.assertFalse(board_hook.is_limit_message("API Error: Rate limit reached"))
         self.assertFalse(board_hook.is_limit_message("429 Too Many Requests"))
 
@@ -139,6 +144,28 @@ class HookTests(unittest.TestCase):
     def test_codex_stop_answers_with_json_when_nothing_applies(self) -> None:
         (self.repo / ".agents" / "board.json").unlink()
         self.assertEqual(self.run_hook("codex", "stop")[1].strip(), "{}")
+
+    def test_copilot_hears_news_and_hands_over_at_its_limit(self) -> None:
+        start = json.loads(self.run_hook("copilot", "session-start", sessionId="p1", source="new")[1])
+        name = self.store.get_status()["agents"][0]["name"]
+        self.assertTrue(name.startswith("copilot-"))
+        self.assertIn(f"You are '{name}' (copilot)", start["additionalContext"])
+        self.assertEqual(self.run_hook("copilot", "stop", sessionId="p1", stop_hook_active=False)[1], "")
+        self.store.send_message("agy", name, "ping")
+        self.assertIn("ping", json.loads(self.run_hook("copilot", "post-tool", sessionId="p1")[1])["additionalContext"])
+        self.store.send_message("agy", name, "one more thing")
+        self.assertEqual(self.run_hook("copilot", "stop", sessionId="p1", stop_hook_active=True)[1], "")
+        answer = json.loads(self.run_hook("copilot", "stop", sessionId="p1", stop_hook_active=False)[1])
+        self.assertEqual(answer["decision"], "block")
+        self.assertIn("one more thing", answer["reason"])
+
+        self.store.heartbeat(name, next_steps="open the PR")
+        for message in ("socket hang up", "Sorry, you've exceeded your weekly rate limit"):
+            self.run_hook("copilot", "error", sessionId="p1", errorContext="model_call",
+                          error={"name": "Error", "message": message})
+        self.assertEqual([t["details"] for t in self.store.list_tasks()], ["open the PR"])
+        self.run_hook("copilot", "session-end", sessionId="p1", reason="user_exit")
+        self.assertEqual({a["name"]: a["status"] for a in self.store.get_status()["agents"]}[name], "ended")
 
     def test_warning_comes_once_and_is_posted(self) -> None:
         now = time.time()
@@ -311,6 +338,8 @@ class InstallTests(unittest.TestCase):
             self.assertIn("statusLine", data)
             codex_hooks = json.loads(codex.read_text())["hooks"]
             self.assertEqual((len(codex_hooks["Stop"]), len(codex_hooks["PostModelRequest"])), (2, 1))
+            copilot = home / ".copilot" / "hooks" / "agent-board.json"
+            self.assertEqual(json.loads(copilot.read_text())["version"], 1)
             self.assertLessEqual(codex_hooks["SessionEnd"][0]["hooks"][0]["timeout"], 3)
             self.assertTrue((home / ".agent-board" / "hooks" / "board_hook.py").exists())
             plugin = (home / ".config" / "opencode" / "plugins" / "agent-board.js").read_text()
@@ -324,6 +353,7 @@ class InstallTests(unittest.TestCase):
                 install.main(["--home", tmp, "--uninstall"])
             self.assertEqual(json.loads(settings.read_text()), original)
             self.assertEqual(json.loads(codex.read_text()), codex_before)
+            self.assertFalse(copilot.exists())
 
 
 if __name__ == "__main__":
