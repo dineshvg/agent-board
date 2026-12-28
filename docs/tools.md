@@ -158,6 +158,12 @@ Errors: the resource is not locked in that project (including an expired lock); 
 ./board.py -p global unlock --agent claude emulator-5554
 ```
 
+## Task names
+
+A task is named after its creator and title, such as `claude-maple/fix-login-button`. The title is lowercased, other characters than `a-z` and `0-9` become `-`, and it is cut at about 40 characters. A title with none of them becomes `task`, and a repeated name gets a number (`-2`). A handoff without a title is named `<agent>/handoff-<branch>`. The name does not change when the task is claimed or retitled.
+
+Tasks also keep a number. `task_id` takes the name or the number, and the REST task URLs take the number.
+
 ## create_task
 
 Adds an `open` task to the queue.
@@ -207,7 +213,7 @@ Claims an `open` task atomically and marks the agent `active`. Claiming a task y
 | Argument | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `agent` | yes | | |
-| `task_id` | yes | | Integer. Ids are unique across projects. |
+| `task_id` | yes | | Name or number. Both are unique across projects. |
 | `project` | no | none | If given, the task must be in that project. `all` matches no task. |
 
 Errors: task not found, or not in the given project; task not `open` and not already claimed by this agent.
@@ -215,7 +221,7 @@ Errors: task not found, or not in the given project; task not `open` and not alr
 A default project from `X-MCP-Project`, `?project=` or `AGENT_BOARD_PROJECT` of a stdio process (direct or forwarding) counts as a given project here. The HTTP server's own `AGENT_BOARD_PROJECT` does not. The same applies to `update_task`.
 
 ```bash
-./board.py -p my-repo task claim --agent agy 1
+./board.py -p my-repo task claim --agent agy claude-maple/smoke-test-release-apk
 ```
 
 ## update_task
@@ -225,7 +231,7 @@ Sets a task's status. Any agent can update any task.
 | Argument | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `agent` | yes | | |
-| `task_id` | yes | | Integer. |
+| `task_id` | yes | | Name or number. |
 | `status` | yes | | `open`, `claimed`, `blocked`, `done` or `cancelled`. |
 | `result` | no | keeps previous | Result summary. |
 | `project` | no | none | As for `claim_task`. |
@@ -235,7 +241,7 @@ Sets a task's status. Any agent can update any task.
 Errors: task not found, or not in the given project; `status` not in the list.
 
 ```bash
-./board.py -p my-repo task update --agent agy 1 --status done --result "Passed"
+./board.py -p my-repo task update --agent agy claude-maple/smoke-test-release-apk --status done --result "Passed"
 ```
 
 ## list_tasks

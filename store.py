@@ -37,6 +37,7 @@ RESERVED_NAMES = ("all", "human", *KNOWN_TOOLS)
 # Sessions that ended or went quiet are dropped from the agent list after this long.
 ENDED_AGENT_SECONDS = 24 * 60 * 60
 UNSEEN_AGENT_SECONDS = 7 * 24 * 60 * 60
+TASK_NAME_LENGTH = 40
 NAME_WORDS = (
     "acorn alder amber anchor apple aspen badger bamboo basil beacon birch bison bramble breeze brook "
     "canyon cedar cherry cinder cliff clover cobalt comet copper coral cove crane crater cypress daisy "
@@ -251,6 +252,7 @@ class BoardStore:
             # Migrate pre-project-scoping databases safely and idempotently.
             self._migrate_project_columns(conn)
             self._add_handoff_columns(conn)
+            self._name_old_tasks(conn)
             conn.executescript(
                 """
                 CREATE INDEX IF NOT EXISTS idx_messages_project_recipient
@@ -259,6 +261,8 @@ class BoardStore:
                     ON tasks (project, status, id);
                 CREATE INDEX IF NOT EXISTS idx_mcp_calls_project
                     ON mcp_calls (project, id);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_slug
+                    ON tasks (slug);
                 """
             )
 
@@ -381,6 +385,7 @@ class BoardStore:
                 "branch": "TEXT",
                 "worktree": "TEXT",
                 "locks_json": "TEXT NOT NULL DEFAULT '[]'",
+                "slug": "TEXT",
             },
         }
         for table, columns in added.items():
@@ -391,6 +396,45 @@ class BoardStore:
         # Agents from before names and tools were separate were named after their tool.
         marks = ", ".join("?" * len(KNOWN_TOOLS))
         conn.execute(f"UPDATE agents SET tool = name WHERE tool IS NULL AND name IN ({marks})", KNOWN_TOOLS)
+
+    @staticmethod
+    def _task_name(conn: sqlite3.Connection, creator: str, label: str) -> str:
+        """A readable name such as claude-maple/fix-login, unique across all projects."""
+        words = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
+        if len(words) > TASK_NAME_LENGTH:
+            words = words[: TASK_NAME_LENGTH + 1].rsplit("-", 1)[0][:TASK_NAME_LENGTH]
+        base = f"{creator}/{words or 'task'}"
+        name, number = base, 1
+        while conn.execute("SELECT 1 FROM tasks WHERE slug = ?", (name,)).fetchone():
+            number += 1
+            name = f"{base}-{number}"
+        return name
+
+    def _name_old_tasks(self, conn: sqlite3.Connection) -> None:
+        if not conn.execute("SELECT 1 FROM tasks WHERE slug IS NULL LIMIT 1").fetchone():
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for row in conn.execute("SELECT id, created_by, title FROM tasks WHERE slug IS NULL ORDER BY id").fetchall():
+                name = self._task_name(conn, row["created_by"], row["title"])
+                conn.execute("UPDATE tasks SET slug = ? WHERE id = ?", (name, row["id"]))
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    def _find_task(self, conn: sqlite3.Connection, ref: int | str, project: str | None) -> sqlite3.Row:
+        """A task by its name, or by its number with or without '#'."""
+        text = str(ref).strip()
+        row = conn.execute("SELECT * FROM tasks WHERE slug = ?", (text,)).fetchone()
+        number = text.removeprefix("#")
+        if not row and number.isascii() and number.isdigit() and int(number) < 2**63:
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(number),)).fetchone()
+        if not row:
+            raise NotFoundError(f"Task '{text}' not found.")
+        if project is not None and project.strip() and row["project"] != self._resolve_project(project):
+            raise NotFoundError(f"Task '{text}' not found in project '{project}'.")
+        return row
 
     def _append_event(self, event_type: str, actor: str, project: str, data: dict[str, Any]) -> None:
         record = {
@@ -789,11 +833,12 @@ class BoardStore:
                 """
                 INSERT INTO tasks (
                     project, title, details, files_json, created_by, assigned_to,
-                    status, created_at, created_iso, updated_at, updated_iso
+                    status, created_at, created_iso, updated_at, updated_iso, slug
                 )
-                VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)
                 """,
-                (proj, title, details.strip(), json.dumps(files_list), creator, assigned_to, now, iso, now, iso),
+                (proj, title, details.strip(), json.dumps(files_list), creator, assigned_to, now, iso, now, iso,
+                 self._task_name(conn, creator, title)),
             )
             task_id = cur.lastrowid
             self._touch_agent(conn, proj, creator, now)
@@ -804,7 +849,8 @@ class BoardStore:
             "task.create",
             creator,
             proj,
-            {"id": task["id"], "title": task["title"], "assigned_to": assigned_to, "files": files_list},
+            {"id": task["id"], "name": task["name"], "title": task["title"], "assigned_to": assigned_to,
+             "files": files_list},
         )
         return task
 
@@ -898,21 +944,23 @@ class BoardStore:
                     INSERT INTO tasks (
                         project, title, details, files_json, created_by, assigned_to, status,
                         created_at, created_iso, updated_at, updated_iso,
-                        kind, handoff_from, branch, worktree, locks_json
+                        kind, handoff_from, branch, worktree, locks_json, slug
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, 'handoff', ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, 'handoff', ?, ?, ?, ?, ?)
                     """,
                     (
                         proj, heading, details or NO_CHECKPOINT, json.dumps(files_list), agent, assigned_to,
                         now, iso, now, iso, agent, branch, worktree, json.dumps(locks),
+                        self._task_name(conn, agent, (title or "").strip() or f"handoff {branch or ''}"),
                     ),
                 ).lastrowid
+            task_name = conn.execute("SELECT slug FROM tasks WHERE id = ?", (task_id,)).fetchone()["slug"]
             # Work this agent had taken over is now part of its own handoff.
             if not covered:
                 conn.execute(
                     "UPDATE tasks SET status = 'done', result = ?, updated_at = ?, updated_iso = ? "
                     "WHERE project = ? AND kind = 'handoff' AND claimed_by = ? AND status = 'claimed' AND id != ?",
-                    (f"Handed on as #{task_id}", now, iso, proj, agent, task_id),
+                    (f"Handed on as {task_name}", now, iso, proj, agent, task_id),
                 )
             if reason != "manual":
                 conn.execute(
@@ -929,7 +977,7 @@ class BoardStore:
                     "limit_reached": "reached its usage limit",
                     "manual": "is handing over its work",
                 }[reason]
-                lines = [f"{agent} {why}. Take over with claim_task {task_id} before touching anything."]
+                lines = [f"{agent} {why}. Take over with claim_task {task_name} before touching anything."]
                 if branch:
                     lines.append(f"Branch: {branch}")
                 if worktree:
@@ -942,7 +990,7 @@ class BoardStore:
                     INSERT INTO messages (project, sender, recipient, kind, subject, body, created_at, created_iso)
                     VALUES (?, ?, ?, 'handoff', ?, ?, ?, ?)
                     """,
-                    (proj, agent, assigned_to or "all", f"Handoff #{task_id}: {task['title']}", "\n".join(lines), now, iso),
+                    (proj, agent, assigned_to or "all", f"Handoff {task_name}: {task['title']}", "\n".join(lines), now, iso),
                 ).lastrowid
 
         for item in expired:
@@ -951,26 +999,22 @@ class BoardStore:
             "task.handoff",
             agent,
             proj,
-            {"id": task["id"], "reason": reason, "created": created, "message_id": msg_id},
+            {"id": task["id"], "name": task["name"], "reason": reason, "created": created, "message_id": msg_id},
         )
         return task | {"created": created}
 
-    def claim_task(self, agent: str, task_id: int, project: str | None = None) -> dict[str, Any]:
+    def claim_task(self, agent: str, task_id: int | str, project: str | None = None) -> dict[str, Any]:
         agent = _validate_identifier(agent, "agent")
         now = time.time()
         iso = _utc_now_iso(now)
         with self._write_tx() as conn:
-            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            if not row:
-                raise NotFoundError(f"Task #{task_id} not found.")
-            if project is not None and project.strip() and row["project"] != self._resolve_project(project):
-                raise NotFoundError(f"Task #{task_id} not found in project '{project}'.")
-            proj = row["project"]
+            row = self._find_task(conn, task_id, project)
+            task_id, proj = row["id"], row["project"]
             if row["status"] == "claimed" and row["claimed_by"] == agent:
                 return self._format_task(row)
             if row["status"] != "open":
                 holder = row["claimed_by"] or row["status"]
-                raise ConflictError(f"Task #{task_id} cannot be claimed (status={row['status']}, held_by={holder}).")
+                raise ConflictError(f"Task {row['slug']} cannot be claimed (status={row['status']}, held_by={holder}).")
             conn.execute(
                 """
                 UPDATE tasks
@@ -984,7 +1028,7 @@ class BoardStore:
             if row["kind"] == "handoff":
                 task |= self._take_over(conn, task, agent, now)
 
-        self._append_event("task.claim", agent, proj, {"id": task_id, "title": task["title"]})
+        self._append_event("task.claim", agent, proj, {"id": task_id, "name": task["name"], "title": task["title"]})
         return task
 
     def _take_over(
@@ -1010,7 +1054,7 @@ class BoardStore:
                     (project, resource, owner, reason, created_at, created_iso, expires_at, expires_iso)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (lock["project"], lock["resource"], agent, f"Taken over from {previous} (handoff #{task['id']})",
+                (lock["project"], lock["resource"], agent, f"Taken over from {previous} (handoff {task['name']})",
                  now, iso, expires_at, _utc_now_iso(expires_at)),
             )
             moved.append(lock["resource"])
@@ -1020,7 +1064,7 @@ class BoardStore:
                 INSERT INTO messages (project, sender, recipient, kind, subject, body, created_at, created_iso)
                 VALUES (?, ?, ?, 'ack', ?, ?, ?, ?)
                 """,
-                (task["project"], agent, previous, f"{agent} took over handoff #{task['id']}",
+                (task["project"], agent, previous, f"{agent} took over handoff {task['name']}",
                  f"{agent} is continuing '{task['title']}'. Don't keep working on it; "
                  "read the board before you do anything else.", now, iso),
             )
@@ -1029,7 +1073,7 @@ class BoardStore:
     def update_task(
         self,
         agent: str,
-        task_id: int,
+        task_id: int | str,
         status: str,
         result: str | None = None,
         project: str | None = None,
@@ -1040,12 +1084,8 @@ class BoardStore:
         now = time.time()
         iso = _utc_now_iso(now)
         with self._write_tx() as conn:
-            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            if not row:
-                raise NotFoundError(f"Task #{task_id} not found.")
-            if project is not None and project.strip() and row["project"] != self._resolve_project(project):
-                raise NotFoundError(f"Task #{task_id} not found in project '{project}'.")
-            proj = row["project"]
+            row = self._find_task(conn, task_id, project)
+            task_id, proj = row["id"], row["project"]
             claimed_by = None if status == "open" else (row["claimed_by"] or agent)
             final_result = result.strip() if result is not None else row["result"]
             conn.execute(
@@ -1059,7 +1099,7 @@ class BoardStore:
             self._touch_agent(conn, proj, agent, now)
             task = self._format_task(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
 
-        self._append_event("task.update", agent, proj, {"id": task_id, "status": status, "result": final_result})
+        self._append_event("task.update", agent, proj, {"id": task_id, "name": task["name"], "status": status, "result": final_result})
         return task
 
     def list_tasks(
@@ -1588,6 +1628,7 @@ class BoardStore:
     def _format_task(row: sqlite3.Row) -> dict[str, Any]:
         return {
             "id": row["id"],
+            "name": row["slug"] or str(row["id"]),
             "project": row["project"],
             "title": row["title"],
             "details": row["details"],
