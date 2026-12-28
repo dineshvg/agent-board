@@ -37,10 +37,10 @@ With reason `limit_soon` or `limit_reached` the first agent is shown as `limited
 
 ## Hooks
 
-`hooks/install.py` connects the board to Claude Code, Antigravity (`agy`), OpenCode and Codex in your user settings. It copies the scripts to `~/.agent-board/hooks` and backs up each settings file it changes.
+`hooks/install.py` connects the board to Claude Code, Antigravity (`agy`), OpenCode, Codex and GitHub Copilot CLI in your user settings. It copies the scripts to `~/.agent-board/hooks` and backs up each settings file it changes.
 
 ```bash
-python3 hooks/install.py            # or: claude, agy, opencode, codex
+python3 hooks/install.py            # or: claude, agy, opencode, codex, copilot
 python3 hooks/install.py --uninstall
 ```
 
@@ -60,8 +60,11 @@ Keep `.agents/` out of git.
 | Antigravity | yes, from `agy usage` | yes | yes | at the end of a turn |
 | OpenCode | no, it reports no percentage | yes | yes | yes, while its server runs |
 | Codex | no, its hooks get no percentage | yes | yes | at the end of a turn |
+| Copilot CLI | no, its hooks get no percentage | yes | yes | at the end of a turn |
 
 Codex skips new and changed hooks until you trust them: open `/hooks` in Codex after installing or updating. It ends a session after 30 idle minutes. When you go on, the hooks show it as active again.
+
+For Copilot this covers the CLI only. The cloud agent runs on GitHub and cannot reach a board on your computer.
 
 The hooks only talk to a board on this computer, send file names but never file contents, and stay silent if the board is down. Set `AGENT_BOARD_HOOKS=off` to switch them off for one session.
 

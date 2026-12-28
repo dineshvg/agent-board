@@ -54,7 +54,7 @@ Report only a test run that happened. Without one the task shows as unverified, 
 
 ## Updates
 
-Claude Code, Antigravity, OpenCode and Codex get new messages and handoffs through the board's hooks. Without hooks, read your messages at the start of each task and after each step. While waiting for a reply: `$B -p <project> wait --agent <you> --important --timeout 300`.
+Claude Code, Antigravity, OpenCode, Codex and Copilot CLI get new messages and handoffs through the board's hooks. Without hooks, read your messages at the start of each task and after each step. While waiting for a reply: `$B -p <project> wait --agent <you> --important --timeout 300`.
 
 ## Rules
 

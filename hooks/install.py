@@ -18,7 +18,7 @@ from typing import Any
 
 SOURCE = Path(__file__).resolve().parent
 MARK = "board_hook.py"
-AGENTS = ("claude", "agy", "opencode", "codex")
+AGENTS = ("claude", "agy", "opencode", "codex", "copilot")
 
 
 class Installer:
@@ -155,6 +155,26 @@ class Installer:
             data.pop("hooks", None)
         if json.dumps(data, sort_keys=True) != before:
             self._write(path, data)
+        return path
+
+    def copilot(self, remove: bool) -> Path:
+        # Copilot CLI reads every file in this folder, so this one is ours alone.
+        path = self._tool_home("COPILOT_HOME", ".copilot") / "hooks" / "agent-board.json"
+        if remove:
+            path.unlink(missing_ok=True)
+            return path
+
+        def entry(event: str) -> list[dict[str, Any]]:
+            return [{"type": "command", "bash": self.command("copilot", event), "timeoutSec": 30}]
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"version": 1, "hooks": {
+            "sessionStart": entry("session-start"),
+            "postToolUse": entry("post-tool"),
+            "errorOccurred": entry("error"),
+            "agentStop": entry("stop"),
+            "sessionEnd": entry("session-end"),
+        }}, indent=2) + "\n", encoding="utf-8")
         return path
 
 
