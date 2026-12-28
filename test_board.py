@@ -332,6 +332,36 @@ class HandoffTests(unittest.TestCase):
         # The next agent changed things since, so the first agent's run says nothing about the result.
         self.assertEqual(self.store.update_task("agy", task["id"], "done")["proof_status"], "unverified")
 
+    def test_a_task_waits_for_the_ones_it_is_blocked_by(self) -> None:
+        build = self.store.create_task("claude", "Build the APK")
+        sign = self.store.create_task("claude", "Sign it")
+        test = self.store.create_task("claude", "Test it", assigned_to="agy", blocked_by=[build["name"], str(sign["id"])])
+        self.assertEqual(test["waiting_on"], [build["name"], sign["name"]])
+        for attempt in (lambda: self.store.claim_task("agy", test["id"]),
+                        lambda: self.store.update_task("agy", test["id"], "claimed")):
+            with self.assertRaises(ConflictError):
+                attempt()
+        self.store.update_task("claude", build["id"], "done")
+        self.store.update_task("claude", sign["id"], "cancelled")
+        self.assertEqual(self.store.list_tasks()[0]["waiting_on"], [sign["name"]])
+        self.assertEqual(self.store.check_inbox("agy"), [])
+        self.store.update_task("claude", sign["id"], "done")
+        self.assertEqual([m["subject"] for m in self.store.check_inbox("agy")], [f"Task {test['name']} can start"])
+        self.assertEqual(self.store.claim_task("agy", test["id"])["waiting_on"], [])
+        with self.assertRaises(NotFoundError):
+            self.store.create_task("claude", "x", blocked_by=["claude/nothing"])
+        with self.assertRaises(NotFoundError):
+            self.store.create_task("claude", "x", blocked_by=[build["name"]], project="other")
+
+    def test_a_blocker_that_is_handed_on_keeps_blocking(self) -> None:
+        self._working_agent()
+        first = self.store.hand_off("opencode")
+        after = self.store.create_task("claude", "Release", blocked_by=[first["name"]])
+        self.store.claim_task("agy", first["id"])
+        second = self.store.hand_off("agy")
+        waiting = next(t for t in self.store.list_tasks() if t["id"] == after["id"])["waiting_on"]
+        self.assertEqual(waiting, [second["name"]])
+
     def test_database_without_handoff_columns_upgrades(self) -> None:
         with self.store._write_tx() as conn:
             for table, column in (("agents", "next_steps"), ("agents", "limit_used_percent"),
@@ -658,6 +688,7 @@ class McpAndHttpTests(unittest.TestCase):
             ["task", "update", "--agent", "agy", "1", "--status", "claimed", "--commit", "1a2b3c4",
              "--test-command", "pytest", "--exit-code", "0"],
             ["handoff", "--agent", "agy", "--commit", "1a2b3c4"],
+            ["task", "add", "--from", "agy", "Later", "--blocked-by", "1", "agy/handoff"],
             ["task", "update", "--agent", "agy", "2", "--status", "done"],
             ["post", "--from", "agy", "--to", "all", "CLI works"],
             ["status", "--json"],
@@ -668,7 +699,7 @@ class McpAndHttpTests(unittest.TestCase):
         self.assertEqual(status["tasks"][0]["proof_status"], "passed")
         self.assertEqual(len(status["agents"]), 1)
         self.assertEqual(len(status["locks"]), 1)
-        self.assertEqual(len(status["tasks"]), 1)
+        self.assertEqual(len(status["tasks"]), 2)
 
 
 class InputHandlingTests(unittest.TestCase):

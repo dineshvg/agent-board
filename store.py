@@ -424,6 +424,7 @@ class BoardStore:
                 "locks_json": "TEXT NOT NULL DEFAULT '[]'",
                 "slug": "TEXT",
                 "proof_json": "TEXT",
+                "blocked_by_json": "TEXT NOT NULL DEFAULT '[]'",
             },
         }
         for table, columns in added.items():
@@ -852,7 +853,9 @@ class BoardStore:
         files: list[str] | None = None,
         assigned_to: str | None = None,
         project: str | None = None,
+        blocked_by: list[str] | None = None,
     ) -> dict[str, Any]:
+        """Add a task. It can't be claimed before every task in blocked_by is done."""
         proj = self._resolve_project(project)
         creator = _validate_identifier(creator, "creator")
         title = title.strip()
@@ -867,21 +870,23 @@ class BoardStore:
         iso = _utc_now_iso(now)
 
         with self._write_tx() as conn:
+            # Only tasks that exist can be named, so there are no circles.
+            blockers = [self._find_task(conn, ref, proj)["slug"] for ref in (blocked_by or []) if str(ref).strip()]
             cur = conn.execute(
                 """
                 INSERT INTO tasks (
                     project, title, details, files_json, created_by, assigned_to,
-                    status, created_at, created_iso, updated_at, updated_iso, slug
+                    status, created_at, created_iso, updated_at, updated_iso, slug, blocked_by_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)
                 """,
                 (proj, title, details.strip(), json.dumps(files_list), creator, assigned_to, now, iso, now, iso,
-                 self._task_name(conn, creator, title)),
+                 self._task_name(conn, creator, title), json.dumps(list(dict.fromkeys(blockers)))),
             )
             task_id = cur.lastrowid
             self._touch_agent(conn, proj, creator, now)
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            task = self._format_task(row)
+            task = self._with_waiting(conn, [self._format_task(row)])[0]
 
         self._append_event(
             "task.create",
@@ -1001,6 +1006,11 @@ class BoardStore:
             task_name = conn.execute("SELECT slug FROM tasks WHERE id = ?", (task_id,)).fetchone()["slug"]
             # Work this agent had taken over is now part of its own handoff.
             if not covered:
+                for old in conn.execute(
+                    "SELECT slug FROM tasks WHERE project = ? AND kind = 'handoff' AND claimed_by = ? "
+                    "AND status = 'claimed' AND id != ?", (proj, agent, task_id),
+                ).fetchall():
+                    self._move_blocker(conn, old["slug"], task_name)
                 conn.execute(
                     "UPDATE tasks SET status = 'done', result = ?, updated_at = ?, updated_iso = ? "
                     "WHERE project = ? AND kind = 'handoff' AND claimed_by = ? AND status = 'claimed' AND id != ?",
@@ -1060,6 +1070,7 @@ class BoardStore:
             if row["status"] != "open":
                 holder = row["claimed_by"] or row["status"]
                 raise ConflictError(f"Task {row['slug']} cannot be claimed (status={row['status']}, held_by={holder}).")
+            self._check_unblocked(conn, row)
             conn.execute(
                 """
                 UPDATE tasks
@@ -1069,7 +1080,9 @@ class BoardStore:
                 (agent, now, iso, task_id),
             )
             self._touch_agent(conn, proj, agent, now, status="active")
-            task = self._format_task(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+            task = self._with_waiting(
+                conn, [self._format_task(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())]
+            )[0]
             if row["kind"] == "handoff":
                 task |= self._take_over(conn, task, agent, now)
 
@@ -1135,6 +1148,8 @@ class BoardStore:
         with self._write_tx() as conn:
             row = self._find_task(conn, task_id, project)
             task_id, proj = row["id"], row["project"]
+            if status == "claimed" and row["status"] != "claimed":
+                self._check_unblocked(conn, row)
             claimed_by = None if status == "open" else (row["claimed_by"] or agent)
             final_result = result.strip() if result is not None else row["result"]
             final_proof = json.dumps(proof) if proof else row["proof_json"]
@@ -1152,10 +1167,56 @@ class BoardStore:
                 (status, claimed_by, final_result, final_proof, now, iso, task_id),
             )
             self._touch_agent(conn, proj, agent, now)
-            task = self._format_task(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+            if status == "done" and row["status"] != "done":
+                self._tell_unblocked(conn, row["slug"], proj, agent, now)
+            task = self._with_waiting(
+                conn, [self._format_task(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())]
+            )[0]
 
         self._append_event("task.update", agent, proj, {"id": task_id, "name": task["name"], "status": status, "result": final_result, "proof": task["proof_status"]})
         return task
+
+    @staticmethod
+    def _waiting_on(conn: sqlite3.Connection, blocked_by: list[str]) -> list[str]:
+        """The blockers that are not done. A cancelled one still counts: its work was not done."""
+        if not blocked_by:
+            return []
+        marks = ", ".join("?" * len(blocked_by))
+        done = {r["slug"] for r in conn.execute(
+            f"SELECT slug FROM tasks WHERE status = 'done' AND slug IN ({marks})", blocked_by)}
+        return [name for name in blocked_by if name not in done]
+
+    def _with_waiting(self, conn: sqlite3.Connection, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [task | {"waiting_on": self._waiting_on(conn, task["blocked_by"])} for task in tasks]
+
+    def _check_unblocked(self, conn: sqlite3.Connection, row: sqlite3.Row) -> None:
+        waiting = self._waiting_on(conn, json.loads(row["blocked_by_json"] or "[]"))
+        if waiting:
+            raise ConflictError(f"Task {row['slug']} cannot be claimed before these are done: {', '.join(waiting)}.")
+
+    @staticmethod
+    def _dependents(conn: sqlite3.Connection, slug: str) -> list[sqlite3.Row]:
+        rows = conn.execute("SELECT * FROM tasks WHERE status NOT IN ('done', 'cancelled') AND blocked_by_json != '[]'")
+        return [r for r in rows.fetchall() if slug in json.loads(r["blocked_by_json"])]
+
+    def _move_blocker(self, conn: sqlite3.Connection, old: str, new: str) -> None:
+        """Work that was handed on is not done yet: wait for the handoff that carries it now."""
+        for row in self._dependents(conn, old):
+            names = [new if name == old else name for name in json.loads(row["blocked_by_json"])]
+            conn.execute(
+                "UPDATE tasks SET blocked_by_json = ? WHERE id = ?", (json.dumps(list(dict.fromkeys(names))), row["id"])
+            )
+
+    def _tell_unblocked(self, conn: sqlite3.Connection, slug: str, project: str, agent: str, now: float) -> None:
+        for row in self._dependents(conn, slug):
+            if row["status"] != "open" or self._waiting_on(conn, json.loads(row["blocked_by_json"])):
+                continue
+            conn.execute(
+                "INSERT INTO messages (project, sender, recipient, kind, subject, body, created_at, created_iso) "
+                "VALUES (?, ?, ?, 'note', ?, ?, ?, ?)",
+                (project, agent, row["assigned_to"] or "all", f"Task {row['slug']} can start",
+                 f"{slug} is done, so '{row['title']}' can be claimed now.", now, _utc_now_iso(now)),
+            )
 
     def list_tasks(
         self,
@@ -1190,7 +1251,7 @@ class BoardStore:
         sql += " ORDER BY id ASC"
         with self._read_conn() as conn:
             rows = conn.execute(sql, params).fetchall()
-        return [self._format_task(r) for r in rows]
+            return self._with_waiting(conn, [self._format_task(r) for r in rows])
 
     def send_message(
         self,
@@ -1449,7 +1510,7 @@ class BoardStore:
                 }
                 for r in lock_rows
             ]
-            tasks = [self._format_task(r) for r in task_rows]
+            tasks = self._with_waiting(conn, [self._format_task(r) for r in task_rows])
             last_message_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0]
 
         for item in expired:
@@ -1701,6 +1762,7 @@ class BoardStore:
             "branch": row["branch"],
             "worktree": row["worktree"],
             "locks": json.loads(row["locks_json"] or "[]"),
+            "blocked_by": json.loads(row["blocked_by_json"] or "[]"),
             "proof": proof,
             "proof_status": _proof_status(proof),
         }
