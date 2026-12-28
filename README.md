@@ -103,7 +103,7 @@ All agents, locks, tasks, messages, events, and MCP clients are scoped by `proje
 - **Console UI:** Use the project switcher in the top bar (**All projects**, any active project, or **+ New project...**).
 - **CLI:** Pass `--project <name>` / `-p <name>`, or set `AGENT_BOARD_PROJECT=<name>`. Use `-p all` on read commands (`status`, `task list`, `inbox`, `log`). List projects with `./board.py projects`.
 - **MCP:** Pass optional `"project": "<name>"` in tool arguments or call `list_projects`.
-- **Shared hardware across repos:** Lock physical devices/emulators under `--project global`.
+- **Shared hardware across repos:** Locks on `emulator-*`, `android:*` and `device:*` are always `global`, whichever project takes them. Use `--project global` for other shared things.
 
 ## Quick CLI examples
 
@@ -123,8 +123,8 @@ AGENT_BOARD_AGENT=reviewer claude
 ./board.py -p my-repo heartbeat --agent claude --status active --branch main --summary "Working on feature"
 
 # Resource locks (TTL default 120m, auto-expires)
-./board.py -p global lock --agent claude emulator-5554 --reason "UI tests"
-./board.py -p global unlock --agent claude emulator-5554
+./board.py -p my-repo lock --agent claude emulator-5554 --reason "UI tests"
+./board.py -p my-repo unlock --agent claude emulator-5554
 
 # Shared task queue
 ./board.py -p my-repo task add --from claude --to agy "Smoke-test release APK" --files app/build.gradle.kts

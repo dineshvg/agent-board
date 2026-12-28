@@ -16,6 +16,7 @@ import re
 import sqlite3
 import time
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -48,6 +49,10 @@ NAME_WORDS = (
     "quill raven reef ridge river robin rowan saffron sage sequoia slate sparrow spruce summit swift "
     "tansy thistle thyme tiger topaz tulip tundra walnut willow wren yarrow zephyr"
 ).split()
+
+# Locks on these always live here, whatever project the agent works in: there is only one device.
+GLOBAL_PROJECT = "global"
+DEVICE_GLOBS = ("emulator-[0-9]*", "android:*", "device:*")
 
 _NAME_RE = re.compile(r"^[a-zA-Z0-9._:/@+-]{1,120}$")
 
@@ -92,6 +97,11 @@ def _validate_identifier(value: str, label: str) -> str:
             f"Invalid {label} '{value}'. Use 1-120 chars from [a-zA-Z0-9._:/@+-]."
         )
     return cleaned
+
+
+def _lock_project(project: str, resource: str) -> str:
+    """The project a lock belongs to: 'global' for devices, else the caller's."""
+    return GLOBAL_PROJECT if any(fnmatchcase(resource, glob) for glob in DEVICE_GLOBS) else project
 
 
 class BoardStore:
@@ -253,6 +263,7 @@ class BoardStore:
             self._migrate_project_columns(conn)
             self._add_handoff_columns(conn)
             self._name_old_tasks(conn)
+            self._move_device_locks(conn)
             conn.executescript(
                 """
                 CREATE INDEX IF NOT EXISTS idx_messages_project_recipient
@@ -422,6 +433,16 @@ class BoardStore:
         except Exception:
             conn.execute("ROLLBACK")
             raise
+
+    @staticmethod
+    def _move_device_locks(conn: sqlite3.Connection) -> None:
+        """Device locks taken inside a project by an older version."""
+        for glob in DEVICE_GLOBS:
+            # If two projects hold the same device, the second lock stays behind until it expires.
+            conn.execute(
+                "UPDATE OR IGNORE locks SET project = ? WHERE project != ? AND resource GLOB ?",
+                (GLOBAL_PROJECT, GLOBAL_PROJECT, glob),
+            )
 
     def _find_task(self, conn: sqlite3.Connection, ref: int | str, project: str | None) -> sqlite3.Row:
         """A task by its name, or by its number with or without '#'."""
@@ -724,6 +745,7 @@ class BoardStore:
         proj = self._resolve_project(project)
         agent = _validate_identifier(agent, "agent")
         resource = _validate_identifier(resource, "resource")
+        lock_proj = _lock_project(proj, resource)
         if ttl_minutes <= 0 or ttl_minutes > 24 * 60:
             raise ValidationError("ttl_minutes must be between 1 and 1440.")
         now = time.time()
@@ -735,12 +757,12 @@ class BoardStore:
             expired = self._reap_expired_locks(conn, now)
             current = conn.execute(
                 "SELECT * FROM locks WHERE project = ? AND resource = ?",
-                (proj, resource),
+                (lock_proj, resource),
             ).fetchone()
             if current and current["owner"] != agent and not force:
                 rem = max(0, int((current["expires_at"] - now) // 60))
                 raise ConflictError(
-                    f"Resource '{resource}' in project '{proj}' is locked by '{current['owner']}' "
+                    f"Resource '{resource}' in project '{lock_proj}' is locked by '{current['owner']}' "
                     f"(expires in ~{rem}m at {current['expires_iso']}). Reason: {current['reason']}"
                 )
             conn.execute(
@@ -755,11 +777,11 @@ class BoardStore:
                     expires_at = excluded.expires_at,
                     expires_iso = excluded.expires_iso
                 """,
-                (proj, resource, agent, reason.strip(), now, now_iso, expires_at, exp_iso),
+                (lock_proj, resource, agent, reason.strip(), now, now_iso, expires_at, exp_iso),
             )
             self._touch_agent(conn, proj, agent, now, status="active")
             result = dict(
-                conn.execute("SELECT * FROM locks WHERE project = ? AND resource = ?", (proj, resource)).fetchone()
+                conn.execute("SELECT * FROM locks WHERE project = ? AND resource = ?", (lock_proj, resource)).fetchone()
             )
 
         for item in expired:
@@ -767,7 +789,7 @@ class BoardStore:
         self._append_event(
             "lock.acquire",
             agent,
-            proj,
+            lock_proj,
             {"resource": resource, "reason": reason.strip(), "ttl_minutes": ttl_minutes, "expires_iso": exp_iso, "force": force},
         )
         return result
@@ -782,28 +804,29 @@ class BoardStore:
         proj = self._resolve_project(project)
         agent = _validate_identifier(agent, "agent")
         resource = _validate_identifier(resource, "resource")
+        lock_proj = _lock_project(proj, resource)
         now = time.time()
         with self._write_tx() as conn:
             expired = self._reap_expired_locks(conn, now)
             current = conn.execute(
                 "SELECT * FROM locks WHERE project = ? AND resource = ?",
-                (proj, resource),
+                (lock_proj, resource),
             ).fetchone()
             if not current:
                 # Raising rolls the reap back, so the expiry is logged when it is committed.
-                raise NotFoundError(f"Resource '{resource}' is not locked in project '{proj}'.")
+                raise NotFoundError(f"Resource '{resource}' is not locked in project '{lock_proj}'.")
             if current["owner"] != agent and not force:
                 raise ConflictError(
-                    f"Resource '{resource}' in project '{proj}' is locked by '{current['owner']}', "
+                    f"Resource '{resource}' in project '{lock_proj}' is locked by '{current['owner']}', "
                     f"not '{agent}'. Use force=True to override."
                 )
-            conn.execute("DELETE FROM locks WHERE project = ? AND resource = ?", (proj, resource))
+            conn.execute("DELETE FROM locks WHERE project = ? AND resource = ?", (lock_proj, resource))
             self._touch_agent(conn, proj, agent, now)
             released = dict(current)
 
         for item in expired:
             self._append_event("lock.expired", "system", item["project"], item)
-        self._append_event("lock.release", agent, proj, {"resource": resource, "previous_owner": released["owner"], "force": force})
+        self._append_event("lock.release", agent, lock_proj, {"resource": resource, "previous_owner": released["owner"], "force": force})
         return released
 
     def create_task(
@@ -1334,7 +1357,9 @@ class BoardStore:
                 )
             else:
                 agent_rows = conn.execute("SELECT * FROM agents WHERE project = ? ORDER BY name ASC", (proj,)).fetchall()
-                lock_rows = conn.execute("SELECT * FROM locks WHERE project = ? ORDER BY resource ASC", (proj,)).fetchall()
+                lock_rows = conn.execute(
+                    "SELECT * FROM locks WHERE project IN (?, ?) ORDER BY resource ASC", (proj, GLOBAL_PROJECT)
+                ).fetchall()
                 task_rows = (
                     conn.execute("SELECT * FROM tasks WHERE project = ? ORDER BY id ASC", (proj,)).fetchall()
                     if include_closed_tasks

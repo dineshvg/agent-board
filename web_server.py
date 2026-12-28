@@ -1441,7 +1441,7 @@ DASHBOARD_HTML = r"""<!doctype html>
         const cells = [
           el("td", { class: "mono", text: l.resource }),
           el("td", {}, el("span", { class: "pill primary", text: l.owner }),
-            currentProject === "all" ? el("span", { class: "pill", style: "margin-left:6px;", text: l.project }) : null),
+            l.project !== currentProject ? el("span", { class: "pill", style: "margin-left:6px;", text: l.project }) : null),
           el("td", { text: l.reason || "—" }),
           el("td", {},
             el("div", { class: "mono muted", text: `${l.remaining_minutes}m left` }),

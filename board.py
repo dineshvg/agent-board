@@ -61,7 +61,7 @@ def _print_status(status: dict) -> None:
     if not locks:
         print("  (none)")
     for lk in locks:
-        proj_tag = f"[{lk['project']}] " if status["project"] == "all" else ""
+        proj_tag = f"[{lk['project']}] " if lk["project"] != status["project"] else ""
         reason = f" — {lk['reason']}" if lk["reason"] else ""
         print(f"  - {proj_tag}{lk['resource']} -> {lk['owner']} ({lk['remaining_minutes']}m left){reason}")
 

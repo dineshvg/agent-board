@@ -128,6 +128,8 @@ Errors: `status` not in the list.
 
 Acquires a lock, or renews it if the agent already holds it. A renewal replaces the reason and the expiry. It also marks the agent `active`.
 
+A device (`emulator-*`, `android:*` or `device:*`, in lower case) is always locked in the project `global`, whatever `project` says. `board_status` shows `global` locks in every project.
+
 | Argument | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `agent` | yes | | |
@@ -140,7 +142,7 @@ Acquires a lock, or renews it if the agent already holds it. A renewal replaces 
 Errors: another agent holds the lock and `force` is false (the message names the owner, expiry and reason); `ttl_minutes` out of range.
 
 ```bash
-./board.py -p global lock --agent claude emulator-5554 --reason "UI tests" --ttl 60
+./board.py -p my-repo lock --agent claude emulator-5554 --reason "UI tests" --ttl 60
 ```
 
 ## release_resource
@@ -157,7 +159,7 @@ Releases a lock.
 Errors: the resource is not locked in that project (including an expired lock); another agent holds it and `force` is false.
 
 ```bash
-./board.py -p global unlock --agent claude emulator-5554
+./board.py -p my-repo unlock --agent claude emulator-5554
 ```
 
 ## Task names

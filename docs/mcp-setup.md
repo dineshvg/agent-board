@@ -92,7 +92,7 @@ Project names are 1-120 characters from `a-z A-Z 0-9 . _ : / @ + -`.
 
 `all` is a query value for `board_status`, `list_tasks`, `check_inbox`, `ack_messages` and `wait_for_message`. Writing to it (`register_agent`, `heartbeat`, `lock_resource`, `release_resource`, `create_task`, `send_message`) is an error, also when it comes from `AGENT_BOARD_PROJECT`.
 
-Use the project `global` by convention for hardware that several repositories share, such as emulators.
+Locks on devices (`emulator-*`, `android:*`, `device:*`) always go to the project `global`, so two repositories cannot lock the same one. Use `global` by convention for anything else that several repositories share.
 
 ## Environment variables
 
