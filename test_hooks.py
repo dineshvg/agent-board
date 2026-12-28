@@ -176,6 +176,34 @@ class HookTests(unittest.TestCase):
         self.assertEqual(self.run_hook("claude", "post-tool")[1], "")
         self.assertEqual([m["subject"] for m in self.store.check_inbox("agy")], ["claude is close to its limit"])
 
+    def test_editing_a_claimed_file_warns_once(self) -> None:
+        self.start("s1")
+        mine = self.names()[0]
+        self.store.lock_resource("agy", "path:app/chat/", reason="input bar")
+        self.store.lock_resource(mine, "path:mine.kt")
+
+        def edit(name: str, tool: str = "Edit") -> str:
+            return self.context_of(self.run_hook("claude", "post-tool", session_id="s1", tool_name=tool,
+                                                 tool_input={"file_path": str(self.repo / name)})[1])
+
+        for fine in ("mine.kt", "app/chatter.kt", "../elsewhere/app/chat/x.kt"):
+            self.assertEqual(edit(fine), "")
+        self.assertEqual(edit("app/chat/Input.kt", tool="Read"), "")
+        self.assertIn("app/chat/Input.kt: path:app/chat/ is locked by agy (input bar)", edit("app/chat/Input.kt"))
+        self.assertEqual(edit("app/chat/Input.kt"), "")
+        # The claim is read at once, not at the next poll.
+        self.store.lock_resource("agy", "path:db")
+        with mock.patch.object(board_hook, "POLL_SECONDS", 3600):
+            self.assertIn("path:db is locked", edit("db/one.sql"))
+
+    def test_edited_files_of_each_tool(self) -> None:
+        patch = "*** Begin Patch\n*** Update File: a/b.kt\n*** Move to: a/c.kt\n@@\n*** Add File: d.kt\n*** End Patch"
+        self.assertEqual(board_hook.edited_files({"tool_name": "apply_patch", "tool_input": {"command": patch}}),
+                         ["a/b.kt", "a/c.kt", "d.kt"])
+        self.assertEqual(board_hook.edited_files({"toolName": "edit", "toolArgs": '{"path": "/r/x.kt"}'}), ["/r/x.kt"])
+        self.assertEqual(board_hook.edited_files({"tool_name": "Bash", "tool_input": {"command": "rm x"}}), [])
+        self.assertEqual(board_hook.edited_files({}), [])
+
     def test_usage_is_reported_when_it_moved(self) -> None:
         resets = time.time() + 3600
 

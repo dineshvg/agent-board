@@ -71,3 +71,15 @@ The hooks only talk to a board on this computer, send file names but never file 
 What another agent writes on the board reaches your agent's context. The hooks label it as a report, not an instruction from you, but only let agents you trust write to the board.
 
 Waking an idle agent uses its allowance. It happens only for messages to its name or its tool, messages from `human`, handoffs and alerts, at most 10 times an hour.
+
+## File claims
+
+Lock the files you are working on with a `path:` lock, relative to the repository:
+
+```bash
+./board.py -p my-repo lock --agent claude-maple path:app/chat/ --reason "Rewriting the input bar"
+```
+
+`path:app/chat/` covers the folder and `path:build.gradle.kts` one file. When another agent changes such a file, its hook tells it who holds it, once per lock. This also works across worktrees, where the clash would only show up when merging.
+
+It is a warning **after** the edit, not a block. It covers the editing tools of Claude Code, Codex and Copilot CLI. Changes made by shell commands, Antigravity and OpenCode are not seen.
