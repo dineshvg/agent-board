@@ -41,7 +41,7 @@ Both files are in `AGENT_BOARD_DIR` (by default next to the scripts; in Docker, 
 
 SQLite in WAL mode, so `board.db-wal` and `board.db-shm` may sit next to it.
 
-- Agents: name, status, branch, worktree path, summary.
+- Agents: name, tool, session ID, status, branch, worktree path, summary. The API does not list session IDs.
 - Locks: resource, owner, reason, times. Expired locks are removed.
 - Tasks: title, details, file list, creator, assignee, claimant, status, result.
 - Messages: sender, recipient, kind, subject, **body**, and who has read them.
@@ -56,6 +56,7 @@ One JSON line per board change, with time, project, type, actor and data. Nothin
 
 | Event | Data |
 | --- | --- |
+| `agent.register` | tool |
 | `heartbeat` | status, branch, worktree, summary |
 | `lock.acquire` | resource, reason, TTL, expiry, force |
 | `lock.release` | resource, previous owner, force |

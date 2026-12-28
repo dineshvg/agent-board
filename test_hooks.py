@@ -139,6 +139,57 @@ class HookTests(unittest.TestCase):
         self.assertIn("your turn", err)
         self.assertNotIn("chatter", err)
 
+    def names(self) -> list[str]:
+        return [a["name"] for a in self.store.get_status()["agents"] if a["tool"] == "claude"]
+
+    def context_of(self, out: str) -> str:
+        return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else ""
+
+    def start(self, session: str) -> str:
+        return self.context_of(self.run_hook("claude", "session-start", session_id=session)[1])
+
+    def test_two_sessions_have_their_own_names_and_can_talk(self) -> None:
+        first_intro, second_intro = self.start("s1"), self.start("s2")
+        first, second = sorted(self.names(), key=lambda n: n not in first_intro)
+        self.assertIn(f"You are '{first}' (claude)", first_intro)
+        self.assertIn(f"You are '{second}' (claude)", second_intro)
+        self.store.send_message(first, second, "for the second")
+        self.assertIn("for the second", self.context_of(self.run_hook("claude", "post-tool", session_id="s2")[1]))
+        self.assertEqual(self.run_hook("claude", "post-tool", session_id="s1")[1], "")
+        self.store.send_message("agy", "claude", "for both")
+        for session in ("s1", "s2"):
+            self.assertIn("for both", self.run_hook("claude", "post-tool", session_id=session)[1])
+        self.run_hook("claude", "session-end", session_id="s1")
+        status = {a["name"]: a["status"] for a in self.store.get_status()["agents"]}
+        self.assertEqual((status[first], status[second]), ("ended", "active"))
+
+    def test_a_new_session_hears_what_arrived_since_the_last_one(self) -> None:
+        self.start("s1")
+        self.run_hook("claude", "session-end", session_id="s1")
+        self.store.send_message("agy", "claude", "while you were away")
+        self.assertIn("while you were away", self.start("s2"))
+
+    def test_chosen_name(self) -> None:
+        with mock.patch.dict(os.environ, {"AGENT_BOARD_AGENT": "reviewer"}):
+            self.assertIn("You are 'reviewer' (claude)", self.start("s1"))
+        with mock.patch.dict(os.environ, {"AGENT_BOARD_AGENT": "not a name"}):
+            self.assertIn("You are 'claude-", self.start("s2"))
+
+    def test_opencode_keeps_the_name_apart_from_the_news(self) -> None:
+        reply = json.loads(self.run_hook("opencode", "session-start", session_id="ses_1")[1])
+        self.assertEqual(reply["text"], "")
+        self.assertIn("(opencode) on the agent board", reply["identity"])
+        again = json.loads(self.run_hook("opencode", "context", session_id="ses_1")[1])
+        self.assertEqual(again["identity"], reply["identity"])
+
+    def test_older_server_without_names(self) -> None:
+        refused = board_hook.BoardError("Unknown tool: register_agent")
+        self.store.send_message("agy", "claude", "ping")
+        self.store.heartbeat("claude")
+        with mock.patch.object(board_hook.RemoteBoard, "register_agent", side_effect=refused):
+            self.run_hook("claude", "post-tool", session_id="s1")
+            self.assertEqual(self.names(), ["claude"])
+
     def test_nothing_happens_without_opt_in_or_for_a_remote_board(self) -> None:
         self.store.send_message("agy", "claude", "ping")
         self._config("http://board.example.com:8787")

@@ -14,12 +14,12 @@ function run(event, payload, signal) {
       signal,
     })
     child.stdout.on("data", (chunk) => (out += chunk))
-    child.on("error", () => resolve(""))
+    child.on("error", () => resolve({}))
     child.on("close", () => {
       try {
-        resolve(JSON.parse(out).text || "")
+        resolve(JSON.parse(out))
       } catch {
-        resolve("")
+        resolve({})
       }
     })
     child.stdin.end(JSON.stringify(payload))
@@ -31,38 +31,65 @@ export default {
   async setup(ctx) {
     const cwd = ctx.location.directory
     const stop = new AbortController()
-    let session = null
-    let waiting = false
-    let notes = []
+    const sessions = new Map()
+    let latest = null
 
-    // Waits in the background and prompts the latest session when something arrives.
-    async function watch() {
-      if (waiting) return
-      waiting = true
-      while (!stop.signal.aborted) {
-        const text = await run("wait", { cwd }, stop.signal)
-        if (!text || !session) break
-        await ctx.session.prompt({ sessionID: session, text })
+    // A subagent works under its parent's name, where OpenCode tells us the parent.
+    async function owner(id) {
+      try {
+        const found = await ctx.session.get({ sessionID: id })
+        return (found?.data ?? found)?.parentID ?? id
+      } catch {
+        return id
       }
-      waiting = false
+    }
+
+    async function stateOf(id) {
+      const key = await owner(id)
+      let state = sessions.get(key)
+      if (!state) {
+        state = { id: key, started: false, waiting: false, identity: "", notes: [] }
+        sessions.set(key, state)
+      }
+      return state
+    }
+
+    // Waits in the background and prompts its session when something arrives.
+    async function watch(state) {
+      if (state.waiting) return
+      state.waiting = true
+      while (!stop.signal.aborted) {
+        const { text } = await run("wait", { cwd, session_id: state.id }, stop.signal)
+        if (!text) break
+        await ctx.session.prompt({ sessionID: state.id, text })
+      }
+      state.waiting = false
     }
 
     await ctx.session.hook("context", async (event) => {
-      const first = session !== event.sessionID
-      session = event.sessionID
-      const text = await run(first ? "session-start" : "context", { cwd }, stop.signal)
+      latest = event.sessionID
+      const state = await stateOf(event.sessionID)
+      const first = !state.started
+      state.started = true
+      const reply = await run(first ? "session-start" : "context", { cwd, session_id: state.id }, stop.signal)
+      if (reply.identity) state.identity = reply.identity
       // The system prompt is rebuilt for every call, so keep a note around for a while.
-      notes = notes.filter((n) => Date.now() - n.at < KEEP_MS)
-      if (text) notes.push({ at: Date.now(), text })
-      for (const note of notes) event.system.push({ type: "text", text: note.text })
-      watch().catch(() => (waiting = false))
+      state.notes = state.notes.filter((n) => Date.now() - n.at < KEEP_MS)
+      if (reply.text) state.notes.push({ at: Date.now(), text: reply.text })
+      if (state.identity) event.system.push({ type: "text", text: state.identity })
+      for (const note of state.notes) event.system.push({ type: "text", text: note.text })
+      watch(state).catch(() => (state.waiting = false))
     })
 
     await ctx.session.hook("retry", async (event) => {
       const message = event.error?.message ?? String(event.error)
-      await run("error", { cwd, message }, stop.signal)
+      const { id } = await stateOf(event.sessionID ?? latest)
+      await run("error", { cwd, message, session_id: id }, stop.signal)
     })
 
-    return () => stop.abort()
+    return async () => {
+      stop.abort()
+      await Promise.all([...sessions.keys()].map((id) => run("session-end", { cwd, session_id: id })))
+    }
   },
 }

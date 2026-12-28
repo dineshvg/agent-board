@@ -329,6 +329,74 @@ class HandoffTests(unittest.TestCase):
             server.server_close()
 
 
+class AgentNameTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = BoardStore(self._tmp.name, default_project="repo")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def name(self, session: str, **more: object) -> str:
+        return self.store.register_agent("claude", session=session, **more)["name"]
+
+    def age(self, name: str, seconds: float) -> None:
+        with self.store._write_tx() as conn:
+            conn.execute("UPDATE agents SET updated_at = updated_at - ? WHERE name = ?", (seconds, name))
+
+    def test_sessions_get_different_names_and_keep_them(self) -> None:
+        names: list[str] = []
+        threads = [threading.Thread(target=lambda i=i: names.append(self.name(f"s{i}"))) for i in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        names.append(self.name("other", project="another"))
+        self.assertEqual(len(set(names)), 9)
+        self.assertTrue(all(n.startswith("claude-") for n in names))
+        self.assertEqual(self.name("s0"), self.name("s0"))
+        self.assertEqual({a["tool"] for a in self.store.get_status()["agents"]}, {"claude"})
+        self.assertNotIn("session", self.store.get_status()["agents"][0])
+
+    def test_chosen_names(self) -> None:
+        self.assertEqual(self.name("a", name="reviewer"), "reviewer")
+        self.assertEqual(self.name("b", name="reviewer"), "reviewer-2")
+        self.assertEqual(self.name("b", name="reviewer"), "reviewer-2")
+        self.store.heartbeat("reviewer", status="ended")
+        self.assertEqual(self.name("c", name="reviewer"), "reviewer")
+        for reserved in ("all", "human", "claude"):
+            with self.assertRaises(ValidationError):
+                self.name("d", name=reserved)
+
+    def test_tool_name_reaches_every_session_of_that_tool(self) -> None:
+        self.store.send_message("agy", "all", "before anyone joined")
+        first, second = self.name("a"), self.name("b")
+        self.assertEqual(self.store.check_inbox(first), [])
+        self.store.send_message("agy", "claude", "to the group")
+        self.store.send_message("agy", first, "only you")
+        self.assertEqual([m["body"] for m in self.store.check_inbox(first)], ["to the group", "only you"])
+        self.assertEqual([m["body"] for m in self.store.check_inbox(second, important_only=True)], ["to the group"])
+        unread = {a["name"]: a["unread_messages"] for a in self.store.get_status()["agents"] if a["tool"]}
+        self.assertEqual((unread[first], unread[second]), (2, 1))
+        group = self.store.check_inbox(first)[0]["id"]
+        self.assertEqual(self.store.ack_messages(first, [group]), 1)
+        self.assertEqual(len(self.store.check_inbox(second)), 1)
+        task = self.store.create_task("agy", "review", assigned_to="claude")
+        self.assertEqual([t["id"] for t in self.store.list_tasks(assigned_to=second)], [task["id"]])
+
+    def test_old_sessions_are_dropped_unless_they_hold_something(self) -> None:
+        ended, holder, quiet = self.name("a"), self.name("b"), self.name("c")
+        self.store.heartbeat("by-hand")
+        self.store.lock_resource(holder, "emulator-5554")
+        self.store.heartbeat(ended, status="ended")
+        self.age(ended, 2 * 86400)
+        for name in (holder, quiet, "by-hand"):
+            self.age(name, 8 * 86400)
+        self.name("d", name="newcomer")  # A generated name could reuse a dropped one.
+        left = {a["name"] for a in self.store.get_status()["agents"]}
+        self.assertEqual(left & {ended, holder, quiet, "by-hand"}, {holder, "by-hand"})
+
+
 class McpAndHttpTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
