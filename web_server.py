@@ -1525,7 +1525,7 @@ DASHBOARD_HTML = r"""<!doctype html>
         const cls = t.status === "done" ? "ok" : (t.status === "blocked" ? "err" : (t.status === "claimed" ? "warn" : ""));
         const owner = t.claimed_by || t.assigned_to || "unassigned";
         const actions = [];
-        if (t.status === "open") {
+        if (t.status === "open" && !t.waiting_on.length) {
           actions.push(el("button", {
             class: "btn btn-text", type: "button", text: "Claim",
             onclick: async () => {
@@ -1567,7 +1567,8 @@ DASHBOARD_HTML = r"""<!doctype html>
             t.worktree ? el("div", { class: "mono muted", text: `Folder: ${t.worktree}` }) : null,
             t.locks.length ? el("div", { class: "mono muted", text: `Locks: ${t.locks.map(l => l.resource).join(", ")}` }) : null,
             t.details ? el("div", { class: "muted", text: t.details }) : null,
-            t.files.length ? el("div", { class: "mono muted", text: t.files.join(", ") }) : null),
+            t.files.length ? el("div", { class: "mono muted", text: t.files.join(", ") }) : null,
+            t.waiting_on.length ? el("div", { class: "mono muted", text: `Waiting on: ${t.waiting_on.join(", ")}` }) : null),
           el("td", {}, el("span", { class: `pill ${cls}`, text: t.status })),
           el("td", { class: "mono", text: owner }),
           el("td", { class: "muted" }, t.result || "—",

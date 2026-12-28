@@ -75,8 +75,9 @@ def _print_status(status: dict) -> None:
         owner = t["claimed_by"] or t["assigned_to"] or "unassigned"
         files = f" [files: {', '.join(t['files'])}]" if t["files"] else ""
         res = f" => {t['result']}" if t["result"] else ""
+        waiting = f" [waiting on {', '.join(t['waiting_on'])}]" if t.get("waiting_on") else ""
         proof = f" [tests {t['proof_status']}]" if t.get("proof") or t["status"] == "done" else ""
-        print(f"  - {proj_tag}{_task_name(t)} [{t['status']}] ({owner}) {t['title']}{files}{res}{proof}")
+        print(f"  - {proj_tag}{_task_name(t)} [{t['status']}] ({owner}) {t['title']}{files}{res}{proof}{waiting}")
 
 
 def _print_messages(messages: list[dict]) -> None:
@@ -169,6 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
     tadd.add_argument("--details", default="")
     tadd.add_argument("--files", nargs="*", default=[])
     tadd.add_argument("--to", dest="assigned_to", default=None)
+    tadd.add_argument("--blocked-by", nargs="+", default=[], metavar="TASK", help="Tasks that must be done first")
     tadd.add_argument("--json", action="store_true")
 
     tclaim = tsub.add_parser("claim", help="Atomically claim an open task")
@@ -306,7 +308,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Released {data['resource']} in {data['project']} (was held by {data['owner']})")
         elif args.cmd == "task":
             if args.task_cmd == "add":
-                data = store.create_task(args.creator, args.title, args.details, args.files, args.assigned_to, project=proj)
+                data = store.create_task(args.creator, args.title, args.details, args.files, args.assigned_to, project=proj, blocked_by=args.blocked_by)
                 _print_json(data) if args.json else print(f"Created task {_task_name(data)} in {data['project']}: {data['title']}")
             elif args.task_cmd == "claim":
                 data = store.claim_task(args.agent, args.id, project=proj)

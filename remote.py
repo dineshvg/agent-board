@@ -106,10 +106,11 @@ class RemoteBoard:
         return self.call("release_resource", agent=agent, resource=resource, force=force, project=project)
 
     def create_task(self, creator: str, title: str, details: str = "", files: list[str] | None = None,
-                    assigned_to: str | None = None, project: str | None = None) -> Any:
+                    assigned_to: str | None = None, project: str | None = None,
+                    blocked_by: list[str] | None = None) -> Any:
         return self.call(
             "create_task", creator=creator, title=title, details=details, files=files,
-            assigned_to=assigned_to, project=project,
+            assigned_to=assigned_to, project=project, blocked_by=blocked_by,
         )
 
     def hand_off(self, agent: str, **more: Any) -> Any:

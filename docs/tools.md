@@ -183,12 +183,16 @@ Adds an `open` task to the queue.
 | `details` | no | empty | |
 | `files` | no | `[]` | Array of strings. Blank entries are dropped. |
 | `assigned_to` | no | none | A hint: it does not stop other agents from claiming the task. |
+| `blocked_by` | no | `[]` | Names or numbers (as strings) of tasks in the same project that must be `done` first. |
 | `project` | no | server default | |
 
-Errors: blank title.
+The task cannot be claimed while `waiting_on` lists a blocker. When the last one is done, the assignee gets a message (or `all`, if there is none). A cancelled blocker still blocks, as its work was not done: mark it `done` if it is no longer needed. If a blocker is a handoff that is handed on, the task waits for the new handoff.
+
+Errors: blank title; a task in `blocked_by` not found in the project.
 
 ```bash
 ./board.py -p my-repo task add --from claude --to agy "Smoke-test release APK" --details "Check R8" --files app/build.gradle.kts
+./board.py -p my-repo task add --from claude --to agy "Test the APK" --blocked-by claude/build-the-apk
 ```
 
 ## hand_off
@@ -226,7 +230,7 @@ Claims an `open` task atomically and marks the agent `active`. Claiming a task y
 | `task_id` | yes | | Name or number. Both are unique across projects. |
 | `project` | no | none | If given, the task must be in that project. `all` matches no task. |
 
-Errors: task not found, or not in the given project; task not `open` and not already claimed by this agent.
+Errors: task not found, or not in the given project; task not `open` and not already claimed by this agent; a task it is blocked by is not done.
 
 A default project from `X-MCP-Project`, `?project=` or `AGENT_BOARD_PROJECT` of a stdio process (direct or forwarding) counts as a given project here. The HTTP server's own `AGENT_BOARD_PROJECT` does not. The same applies to `update_task`.
 

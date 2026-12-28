@@ -140,6 +140,8 @@ TOOLS: list[dict[str, Any]] = [
                 "details": {"type": "string", "default": ""},
                 "files": {"type": "array", "items": {"type": "string"}},
                 "assigned_to": {"type": "string"},
+                "blocked_by": {"type": "array", "items": {"type": "string"},
+                               "description": "Names or numbers of tasks that must be done first."},
             },
         },
     },
@@ -396,6 +398,7 @@ def call_tool(store: BoardStore, name: str, args: dict[str, Any], default_projec
             files=list(args.get("files") or []),
             assigned_to=args.get("assigned_to"),
             project=proj,
+            blocked_by=list(args.get("blocked_by") or []),
         )
     if name == "claim_task":
         return store.claim_task(
