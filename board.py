@@ -63,7 +63,8 @@ def _print_status(status: dict) -> None:
     for lk in locks:
         proj_tag = f"[{lk['project']}] " if lk["project"] != status["project"] else ""
         reason = f" — {lk['reason']}" if lk["reason"] else ""
-        print(f"  - {proj_tag}{lk['resource']} -> {lk['owner']} ({lk['remaining_minutes']}m left){reason}")
+        queue = f" [waiting: {', '.join(lk['queue'])}]" if lk.get("queue") else ""
+        print(f"  - {proj_tag}{lk['resource']} -> {lk['owner']} ({lk['remaining_minutes']}m left){reason}{queue}")
 
     tasks = status["tasks"]
     print(f"\nTasks ({len(tasks)}):")
@@ -138,6 +139,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--reason", default="")
     sp.add_argument("--ttl", type=int, default=DEFAULT_LOCK_TTL_MINUTES, help="TTL in minutes (default: 120)")
     sp.add_argument("--force", action="store_true")
+    sp.add_argument("--wait", action="store_true", help="Queue for it if another agent holds it")
     sp.add_argument("--json", action="store_true")
 
     sp = sub.add_parser("unlock", help="Release a resource lock")
@@ -271,11 +273,24 @@ def main(argv: list[str] | None = None) -> int:
             )
             _print_json(data) if args.json else print(f"Handoff {_task_name(data)} in {data['project']}: {data['title']}")
         elif args.cmd == "lock":
-            data = store.lock_resource(args.agent, args.resource, args.reason, args.ttl, args.force, project=proj)
-            _print_json(data) if args.json else print(f"Locked {data['resource']} in {data['project']} for {data['owner']} until {data['expires_iso']}")
+            data = store.lock_resource(args.agent, args.resource, args.reason, args.ttl, args.force, project=proj, wait=args.wait)
+            if args.json:
+                _print_json(data)
+            elif data.get("acquired", True):
+                print(f"Locked {data['resource']} in {data['project']} for {data['owner']} until {data['expires_iso']}")
+            else:
+                print(
+                    f"NOT locked: {data['resource']} is held by {data['owner']} until {data['expires_iso']}. "
+                    f"You are number {data['position']} in the queue and get a message when it is yours."
+                )
         elif args.cmd == "unlock":
             data = store.release_resource(args.agent, args.resource, args.force, project=proj)
-            _print_json(data) if args.json else print(f"Released {data['resource']} in {data['project']} (was held by {data['owner']})")
+            if args.json:
+                _print_json(data)
+            elif data.get("left_queue"):
+                print(f"Left the queue for {data['resource']} (held by {data['owner']})")
+            else:
+                print(f"Released {data['resource']} in {data['project']} (was held by {data['owner']})")
         elif args.cmd == "task":
             if args.task_cmd == "add":
                 data = store.create_task(args.creator, args.title, args.details, args.files, args.assigned_to, project=proj)

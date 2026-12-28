@@ -86,6 +86,55 @@ class BoardStoreTests(unittest.TestCase):
         with self.assertRaises(NotFoundError):
             self.store.release_resource("agy", "emulator-5554")
 
+    def test_queue_for_a_busy_lock(self) -> None:
+        self.store.lock_resource("claude", "emulator-5554", project="repo-a")
+        first = self.store.lock_resource("agy", "emulator-5554", reason="smoke", project="repo-b", wait=True)
+        self.assertEqual((first["acquired"], first["owner"], first["position"]), (False, "claude", 1))
+        self.assertEqual(self.store.lock_resource("opencode", "emulator-5554", wait=True)["position"], 2)
+        # Asking again keeps the place.
+        self.assertEqual(self.store.lock_resource("agy", "emulator-5554", project="repo-b", wait=True)["position"], 1)
+        self.assertEqual(self.store.get_status()["locks"][0]["queue"], ["agy", "opencode"])
+
+        self.store.release_resource("claude", "emulator-5554", project="repo-a")
+        lock = self.store.get_status()["locks"][0]
+        self.assertEqual((lock["owner"], lock["queue"]), ("agy", ["opencode"]))
+        self.assertLessEqual(lock["remaining_minutes"], 10)
+        told = self.store.check_inbox("agy", project="repo-b", important_only=True)
+        self.assertEqual([(m["sender"], m["subject"]) for m in told], [("board", "emulator-5554 is yours")])
+        self.assertTrue(self.store.lock_resource("agy", "emulator-5554", ttl_minutes=60, project="repo-b")["acquired"])
+
+        self.assertTrue(self.store.release_resource("opencode", "emulator-5554")["left_queue"])
+        self.store.release_resource("agy", "emulator-5554", project="repo-b")
+        self.assertEqual(self.store.get_status()["locks"], [])
+
+    def test_queue_from_the_command_line(self) -> None:
+        env = {**os.environ, "AGENT_BOARD_DIR": self._tmp.name}
+        self.store.lock_resource("claude", "path:a")
+        said = [
+            subprocess.run([sys.executable, str(BOARD_DIR / "board.py"), *args], text=True, capture_output=True, env=env,
+                           timeout=10).stdout
+            for args in (["lock", "--agent", "agy", "path:a", "--wait"], ["status"], ["unlock", "--agent", "agy", "path:a"])
+        ]
+        self.assertIn("NOT locked: path:a is held by claude", said[0])
+        self.assertIn("[waiting: agy]", said[1])
+        self.assertIn("Left the queue for path:a", said[2])
+
+    def test_queue_moves_on_when_a_lock_expires_or_its_session_ends(self) -> None:
+        self.store.lock_resource("claude", "path:a")
+        self.store.lock_resource("opencode", "path:a", wait=True)
+        self.store.lock_resource("copilot", "path:a", wait=True)
+        self.store.lock_resource("agy", "path:a", wait=True)
+        self.store.heartbeat("opencode", status="ended")
+        self.store.heartbeat("copilot", status="limited")
+        with self.store._write_tx() as conn:
+            conn.execute("UPDATE locks SET expires_at = ?", (time.time() - 1,))
+        # Nobody calls anything but the waiting agent itself.
+        got = self.store.wait_for_message("agy", timeout_seconds=0.1)
+        self.assertEqual([m["subject"] for m in got], ["path:a is yours"])
+        self.store.lock_resource("claude", "path:a", wait=True)
+        self.store.heartbeat("agy", status="ended")
+        self.assertEqual(self.store.get_status()["locks"][0]["owner"], "claude")
+
     def test_task_claim_race_and_lifecycle(self) -> None:
         task = self.store.create_task("claude", "Smoke-test APK", details="Check R8", files=["app/build.gradle.kts"], assigned_to="agy")
         tid = task["id"]
