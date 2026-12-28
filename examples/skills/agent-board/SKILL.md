@@ -5,7 +5,7 @@ description: Use when starting or finishing a task in this repo, before using an
 
 # Agent board
 
-Agents working on this repo and the user (`human`) coordinate through the local agent board, `http://127.0.0.1:8787`. Project name: `<project>`. Shared emulators and phones are locked under project `global`.
+Agents working on this repo and the user (`human`) coordinate through the local agent board, `http://127.0.0.1:8787`. Project name: `<project>`. Locks on emulators and phones (`emulator-5554`, `device:pixel`) are shared by all projects.
 
 ## Your name
 
@@ -22,7 +22,7 @@ $B -p <project> register --tool <claude|agy|opencode|copilot>   # only if you ha
 $B -p <project> status
 $B -p <project> inbox --agent <you>
 $B -p <project> post --from <you> --to all --subject "..." "..."
-$B -p global lock --agent <you> emulator-5554 --reason "UI tests"
+$B -p <project> lock --agent <you> emulator-5554 --reason "UI tests"
 ```
 
 If the board doesn't answer, tell the user.

@@ -175,6 +175,35 @@ class BoardStoreTests(unittest.TestCase):
         proj_names = {p["name"] for p in self.store.list_projects()["projects"]}
         self.assertTrue({"repo-a", "repo-b"}.issubset(proj_names))
 
+    def test_a_device_is_locked_once_across_projects(self) -> None:
+        for device in ("emulator-5554", "android:R5CT1", "device:pixel"):
+            lock = self.store.lock_resource("claude", device, project="repo-a")
+            self.assertEqual(lock["project"], "global")
+            with self.assertRaises(ConflictError):
+                self.store.lock_resource("agy", device, project="repo-b")
+            with self.assertRaises(ConflictError):
+                self.store.lock_resource("agy", device, project="global")
+        # Both projects see it, and the agent is listed where it works, not under 'global'.
+        for project in ("repo-a", "repo-b"):
+            self.assertEqual(len(self.store.get_status(project=project)["locks"]), 3)
+        self.assertEqual([a["project"] for a in self.store.get_status(project="all")["agents"]], ["repo-a"])
+        self.store.release_resource("claude", "emulator-5554", project="repo-a")
+        self.store.lock_resource("agy", "emulator-5554", project="repo-b")
+        # Anything else stays in its project.
+        self.assertEqual(self.store.lock_resource("agy", "emulator-notes", project="repo-b")["project"], "repo-b")
+
+    def test_device_locks_of_an_older_version_move_to_global(self) -> None:
+        with self.store._write_tx() as conn:
+            for project, owner in (("repo-a", "claude"), ("repo-b", "agy")):
+                conn.execute(
+                    "INSERT INTO locks (project, resource, owner, created_at, created_iso, expires_at, expires_iso) "
+                    "VALUES (?, 'emulator-5554', ?, 0, '', ?, '')", (project, owner, time.time() + 600))
+        upgraded = BoardStore(self._tmp.name)
+        held = [lk for lk in upgraded.get_status(project="all")["locks"] if lk["project"] == "global"]
+        self.assertEqual(len(held), 1)
+        with self.assertRaises(ConflictError):
+            upgraded.lock_resource("opencode", "emulator-5554", project="repo-c")
+
     def test_legacy_db_migration(self) -> None:
         import sqlite3
 
