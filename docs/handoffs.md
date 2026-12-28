@@ -23,7 +23,7 @@ Some things to know:
 ## Handoffs
 
 1. While working, an agent saves a checkpoint: `heartbeat` with `next_steps` (what is left). Clear it with an empty string when the task is done.
-2. `hand_off` opens a task of kind `handoff` with the checkpoint, branch, worktree and the agent's locks (including `global` ones), and posts a `handoff` message. Calling it again updates the open handoff.
+2. `hand_off` opens a task of kind `handoff` with the checkpoint, branch, worktree and the agent's locks (including `global` ones), and posts a `handoff` message. Calling it again updates the open handoff. Add the commit, test command and exit code, so the next agent knows what was [tested](tools.md#proof).
 3. Another agent takes it with `claim_task`. Only one can win. The locks move to it and the first agent is told.
 
 With reason `limit_soon` or `limit_reached` the first agent is shown as `limited`, until its reset time where that is known.

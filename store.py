@@ -55,6 +55,8 @@ GLOBAL_PROJECT = "global"
 DEVICE_GLOBS = ("emulator-[0-9]*", "android:*", "device:*")
 
 _NAME_RE = re.compile(r"^[a-zA-Z0-9._:/@+-]{1,120}$")
+_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+MAX_TEST_COMMAND = 500
 
 
 class BoardError(Exception):
@@ -71,6 +73,41 @@ class NotFoundError(BoardError):
 
 class ValidationError(BoardError):
     """Raised when an input value is invalid."""
+
+
+def _proof(
+    agent: str, commit: str | None, test_command: str | None, exit_code: int | None, now: float
+) -> dict[str, Any] | None:
+    """What an agent says it ran, or None when it says nothing. The board does not check it."""
+    commit = (commit or "").strip().lower() or None
+    command = (test_command or "").strip() or None
+    if commit is None and command is None and exit_code is None:
+        return None
+    if commit and not _COMMIT_RE.match(commit):
+        raise ValidationError("commit must be a Git commit hash of 7 to 64 hex digits.")
+    if (command is None) != (exit_code is None):
+        raise ValidationError("Give test_command and exit_code together.")
+    if command and len(command) > MAX_TEST_COMMAND:
+        raise ValidationError(f"test_command must be at most {MAX_TEST_COMMAND} characters.")
+    return {
+        "commit": commit, "test_command": command, "exit_code": exit_code, "by": agent, "at_iso": _utc_now_iso(now),
+    }
+
+
+def _proof_status(proof: dict[str, Any] | None) -> str:
+    """'passed' needs a commit and a test run that ended with 0; anything less is 'unverified'."""
+    if not proof or proof["exit_code"] is None:
+        return "unverified"
+    if proof["exit_code"] != 0:
+        return "failed"
+    return "passed" if proof["commit"] else "unverified"
+
+
+def proof_text(proof: dict[str, Any] | None) -> str:
+    if not proof:
+        return "unverified: no commit or test result given"
+    ran = f"`{proof['test_command']}` ended with {proof['exit_code']}" if proof["test_command"] else "no test result"
+    return f"{_proof_status(proof)}: {ran} on {proof['commit'] or 'no commit'} (reported by {proof['by']})"
 
 
 def default_board_dir() -> Path:
@@ -397,6 +434,7 @@ class BoardStore:
                 "worktree": "TEXT",
                 "locks_json": "TEXT NOT NULL DEFAULT '[]'",
                 "slug": "TEXT",
+                "proof_json": "TEXT",
             },
         }
         for table, columns in added.items():
@@ -890,6 +928,9 @@ class BoardStore:
         resets_at: float | None = None,
         only_if_uncovered: bool = False,
         project: str | None = None,
+        commit: str | None = None,
+        test_command: str | None = None,
+        exit_code: int | None = None,
     ) -> dict[str, Any]:
         """Offer this agent's unfinished work to the others.
 
@@ -905,6 +946,7 @@ class BoardStore:
         files_list = [f.strip() for f in (files or []) if f.strip()]
         now = time.time()
         iso = _utc_now_iso(now)
+        proof = _proof(agent, commit, test_command, exit_code, now)
         msg_id: int | None = None
 
         with self._write_tx() as conn:
@@ -977,6 +1019,8 @@ class BoardStore:
                         self._task_name(conn, agent, (title or "").strip() or f"handoff {branch or ''}"),
                     ),
                 ).lastrowid
+            if proof:
+                conn.execute("UPDATE tasks SET proof_json = ? WHERE id = ?", (json.dumps(proof), task_id))
             task_name = conn.execute("SELECT slug FROM tasks WHERE id = ?", (task_id,)).fetchone()["slug"]
             # Work this agent had taken over is now part of its own handoff.
             if not covered:
@@ -1007,6 +1051,7 @@ class BoardStore:
                     lines.append(f"Worktree: {worktree}")
                 if locks:
                     lines.append("Locks that move to you: " + ", ".join(lk["resource"] for lk in locks))
+                lines.append(f"Tests: {proof_text(proof)}")
                 lines.append(f"Next steps: {task['details']}")
                 msg_id = conn.execute(
                     """
@@ -1100,29 +1145,39 @@ class BoardStore:
         status: str,
         result: str | None = None,
         project: str | None = None,
+        commit: str | None = None,
+        test_command: str | None = None,
+        exit_code: int | None = None,
     ) -> dict[str, Any]:
         agent = _validate_identifier(agent, "agent")
         if status not in VALID_TASK_STATUSES:
             raise ValidationError(f"status must be one of: {', '.join(VALID_TASK_STATUSES)}")
         now = time.time()
         iso = _utc_now_iso(now)
+        proof = _proof(agent, commit, test_command, exit_code, now)
         with self._write_tx() as conn:
             row = self._find_task(conn, task_id, project)
             task_id, proj = row["id"], row["project"]
             claimed_by = None if status == "open" else (row["claimed_by"] or agent)
             final_result = result.strip() if result is not None else row["result"]
+            final_proof = json.dumps(proof) if proof else row["proof_json"]
+            if not proof and final_proof and (
+                status == "open" or (status == "done" and json.loads(final_proof)["by"] != agent)
+            ):
+                # Reopened work, or work somebody else continued, is not covered by the earlier test run.
+                final_proof = None
             conn.execute(
                 """
                 UPDATE tasks
-                SET status = ?, claimed_by = ?, result = ?, updated_at = ?, updated_iso = ?
+                SET status = ?, claimed_by = ?, result = ?, proof_json = ?, updated_at = ?, updated_iso = ?
                 WHERE id = ?
                 """,
-                (status, claimed_by, final_result, now, iso, task_id),
+                (status, claimed_by, final_result, final_proof, now, iso, task_id),
             )
             self._touch_agent(conn, proj, agent, now)
             task = self._format_task(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
 
-        self._append_event("task.update", agent, proj, {"id": task_id, "name": task["name"], "status": status, "result": final_result})
+        self._append_event("task.update", agent, proj, {"id": task_id, "name": task["name"], "status": status, "result": final_result, "proof": task["proof_status"]})
         return task
 
     def list_tasks(
@@ -1651,6 +1706,7 @@ class BoardStore:
 
     @staticmethod
     def _format_task(row: sqlite3.Row) -> dict[str, Any]:
+        proof = json.loads(row["proof_json"]) if row["proof_json"] else None
         return {
             "id": row["id"],
             "name": row["slug"] or str(row["id"]),
@@ -1670,4 +1726,6 @@ class BoardStore:
             "branch": row["branch"],
             "worktree": row["worktree"],
             "locks": json.loads(row["locks_json"] or "[]"),
+            "proof": proof,
+            "proof_status": _proof_status(proof),
         }

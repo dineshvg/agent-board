@@ -1532,7 +1532,14 @@ DASHBOARD_HTML = r"""<!doctype html>
             t.files.length ? el("div", { class: "mono muted", text: t.files.join(", ") }) : null),
           el("td", {}, el("span", { class: `pill ${cls}`, text: t.status })),
           el("td", { class: "mono", text: owner }),
-          el("td", { class: "muted", text: t.result || "—" }),
+          el("td", { class: "muted" }, t.result || "—",
+            t.proof || t.status === "done" ? el("div", {}, el("span", {
+              class: `pill ${{ passed: "ok", failed: "err" }[t.proof_status] || "warn"}`,
+              text: t.proof_status === "unverified" ? "unverified" : `tests ${t.proof_status}`,
+              title: t.proof ? `Reported by ${t.proof.by}, not checked by the board` : "No commit or test result given",
+            })) : null,
+            t.proof && t.proof.test_command ? el("div", { class: "mono", text: `${t.proof.test_command} → ${t.proof.exit_code}` }) : null,
+            t.proof && t.proof.commit ? el("div", { class: "mono", text: t.proof.commit.slice(0, 12) }) : null),
           el("td", { class: "mono muted", text: t.updated_iso }),
           el("td", {}, el("div", { class: "chip-row" }, ...actions)),
         );

@@ -92,6 +92,9 @@ TOOLS: list[dict[str, Any]] = [
                 "reason": {"type": "string", "enum": list(VALID_HANDOFF_REASONS), "default": "manual"},
                 "resets_at": {"type": "number", "description": "Unix time when your usage limit resets."},
                 "only_if_uncovered": {"type": "boolean", "default": False},
+                "commit": {"type": "string", "description": "Hash of the commit you tested."},
+                "test_command": {"type": "string", "description": "The test command you ran on it, without secrets."},
+                "exit_code": {"type": "integer", "description": "What that command returned."},
             },
         },
     },
@@ -152,7 +155,8 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "update_task",
-        "description": "Update a task's status (open, claimed, blocked, done, cancelled) and optional result summary.",
+        "description": "Update a task's status (open, claimed, blocked, done, cancelled) and optional result summary. "
+        "With done, say what you tested: commit, test_command and exit_code. Otherwise it shows as unverified.",
         "inputSchema": {
             "type": "object",
             "required": ["agent", "task_id", "status"],
@@ -161,6 +165,9 @@ TOOLS: list[dict[str, Any]] = [
                 "task_id": {"type": "string", "description": "Task name or number."},
                 "status": {"type": "string", "enum": list(VALID_TASK_STATUSES)},
                 "result": {"type": "string"},
+                "commit": {"type": "string", "description": "Hash of the commit you tested."},
+                "test_command": {"type": "string", "description": "The test command you ran on it, without secrets."},
+                "exit_code": {"type": "integer", "description": "What that command returned."},
             },
         },
     },
@@ -358,6 +365,9 @@ def call_tool(store: BoardStore, name: str, args: dict[str, Any], default_projec
             resets_at=_optional(float, args.get("resets_at")),
             only_if_uncovered=bool(args.get("only_if_uncovered", False)),
             project=proj,
+            commit=args.get("commit"),
+            test_command=args.get("test_command"),
+            exit_code=_optional(int, args.get("exit_code")),
         )
     if name == "lock_resource":
         return store.lock_resource(
@@ -397,6 +407,9 @@ def call_tool(store: BoardStore, name: str, args: dict[str, Any], default_projec
             status=str(args["status"]),
             result=args.get("result"),
             project=proj,
+            commit=args.get("commit"),
+            test_command=args.get("test_command"),
+            exit_code=_optional(int, args.get("exit_code")),
         )
     if name == "list_tasks":
         return store.list_tasks(

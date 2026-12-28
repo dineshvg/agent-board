@@ -333,6 +333,34 @@ class HandoffTests(unittest.TestCase):
         got = self.store.wait_for_message("claude", timeout_seconds=0.1, since_id=since, important_only=True)
         self.assertEqual([m["body"] for m in got], ["stop", "your turn"])
 
+    def test_proof_of_a_test_run(self) -> None:
+        task = self.store.create_task("claude", "Fix login")
+        self.assertEqual((task["proof"], task["proof_status"]), (None, "unverified"))
+        done = {"status": "done", "agent": "claude", "task_id": task["id"]}
+        ran = {"commit": "1A2B3C4", "test_command": "./gradlew test"}
+        self.assertEqual(self.store.update_task(**done, **ran, exit_code=1)["proof_status"], "failed")
+        passed = self.store.update_task(**done, **ran, exit_code=0)
+        self.assertEqual(passed["proof_status"], "passed")
+        self.assertEqual((passed["proof"]["commit"], passed["proof"]["by"]), ("1a2b3c4", "claude"))
+        # Tests on work that is not committed prove less.
+        self.assertEqual(
+            self.store.update_task(**done, test_command="./gradlew test", exit_code=0)["proof_status"], "unverified")
+        self.store.update_task(**done, **ran, exit_code=0)
+        self.assertIsNone(self.store.update_task("claude", task["id"], "open")["proof"])
+        for bad in ({"commit": "main"}, {"test_command": "x"}, {"exit_code": 0}, {"test_command": "x" * 501, "exit_code": 0}):
+            with self.assertRaises(ValidationError):
+                self.store.update_task(**done, **bad)
+
+    def test_proof_travels_with_a_handoff_but_not_past_it(self) -> None:
+        self._working_agent()
+        task = self.store.hand_off("opencode", commit="1a2b3c4", test_command="pytest", exit_code=0)
+        self.assertIn("passed: `pytest` ended with 0 on 1a2b3c4", self.store.check_inbox("agy")[0]["body"])
+        # The limit hook repeats the handoff without any proof.
+        self.store.hand_off("opencode", reason="limit_reached")
+        self.assertEqual(self.store.claim_task("agy", task["id"])["proof_status"], "passed")
+        # The next agent changed things since, so the first agent's run says nothing about the result.
+        self.assertEqual(self.store.update_task("agy", task["id"], "done")["proof_status"], "unverified")
+
     def test_database_without_handoff_columns_upgrades(self) -> None:
         with self.store._write_tx() as conn:
             for table, column in (("agents", "next_steps"), ("agents", "limit_used_percent"),
@@ -656,12 +684,17 @@ class McpAndHttpTests(unittest.TestCase):
             ["heartbeat", "--agent", "agy", "--status", "active", "--summary", "smoke"],
             ["lock", "--agent", "agy", "checkout:release"],
             ["task", "add", "--from", "agy", "Check UI"],
+            ["task", "update", "--agent", "agy", "1", "--status", "claimed", "--commit", "1a2b3c4",
+             "--test-command", "pytest", "--exit-code", "0"],
+            ["handoff", "--agent", "agy", "--commit", "1a2b3c4"],
+            ["task", "update", "--agent", "agy", "2", "--status", "done"],
             ["post", "--from", "agy", "--to", "all", "CLI works"],
             ["status", "--json"],
         ]:
             proc = subprocess.run([sys.executable, str(BOARD_DIR / "board.py"), *args], text=True, capture_output=True, env=env, timeout=10)
             self.assertEqual(proc.returncode, 0, proc.stderr)
         status = json.loads(proc.stdout)
+        self.assertEqual(status["tasks"][0]["proof_status"], "passed")
         self.assertEqual(len(status["agents"]), 1)
         self.assertEqual(len(status["locks"]), 1)
         self.assertEqual(len(status["tasks"]), 1)
