@@ -1,6 +1,6 @@
 # MCP setup
 
-Agent Board speaks MCP over HTTP and over stdio. Both offer the same [tools](tools.md). Read [security](security.md) before you expose the server: it has no authentication.
+Agent Board speaks MCP over HTTP and over stdio. Both offer the same [tools](tools.md). Read [security](security.md) before you expose the server: it needs no sign-in until you set a [token](security.md#access-token).
 
 The code needs Python 3 and only the standard library. It imports `fcntl`, so it runs on Unix-like systems.
 
@@ -46,6 +46,7 @@ curl -s http://127.0.0.1:8787/mcp \
 
 | Header | Effect |
 | --- | --- |
+| `Authorization` | `Bearer <token>`. Needed when the server has a [token](security.md#access-token). Add it to your MCP client's HTTP headers. |
 | `X-MCP-Project` | Default project for this request. `?project=<name>` does the same; the header wins. |
 | `X-MCP-Client` | Client name shown in the console. Without it, the first part of `User-Agent` is used. On `initialize`, `clientInfo.name` wins. |
 | `X-MCP-Transport` | `stdio` marks the client as stdio in the console. The forwarder sets it. |
@@ -104,6 +105,9 @@ Use the project `global` by convention for hardware that several repositories sh
 | `AGENT_BOARD_ALLOWED_HOSTS` | `web_server.py` | empty | Extra host names accepted in the `Host` header, comma-separated. Ports are ignored. See [security](security.md#allowed-hosts). |
 | `AGENT_BOARD_STDIO_SCRIPT` | `web_server.py` | `mcp_server.py` next to `web_server.py` | Script path shown in the console's stdio snippet. It changes nothing else. |
 | `AGENT_BOARD_URL` | `mcp_server.py` | empty (direct mode) | Server base URL, without `/mcp`. |
+| `AGENT_BOARD_TOKEN` | server, `board.py`, `mcp_server.py` (forwarding mode), hooks | the file `token` in `AGENT_BOARD_HOME`, else none | [Access token](security.md#access-token), at least 16 characters. |
+| `AGENT_BOARD_HOME` | server, `board.py`, `mcp_server.py`, hooks | `~/.agent-board` | Directory of the `token` file and the hooks' state. |
+| `AGENT_BOARD_ALLOW_NO_TOKEN` | `web_server.py` | empty (the image sets `1`) | `1` lets the server listen beyond this computer without a token. |
 | `AGENT_BOARD_AGENT` | the [hooks](handoffs.md#agent-names) | a generated name | Agent name for the session you start with it. |
 | `AGENT_BOARD_CLIENT` | `mcp_server.py` (forwarding mode) | `stdio-forwarder` | Client name sent until `initialize` supplies `clientInfo.name`. |
 
@@ -118,6 +122,8 @@ The image and `compose.yaml` set these:
 | `AGENT_BOARD_PORT` | `8787` |
 | `AGENT_BOARD_PROJECT` | from your shell or `.env`, else `default` |
 | `AGENT_BOARD_ALLOWED_HOSTS` | from your shell or `.env`, else empty |
+| `AGENT_BOARD_TOKEN` | from your shell or `.env`, else empty |
+| `AGENT_BOARD_ALLOW_NO_TOKEN` | `1` |
 | `AGENT_BOARD_STDIO_SCRIPT` | from your shell or `.env`, else `/app/mcp_server.py` |
 
 Docker Compose reads `.env`. The Python scripts do not.

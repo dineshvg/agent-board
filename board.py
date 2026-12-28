@@ -6,13 +6,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import secrets
 import sys
 from pathlib import Path
 
 # Allow invoking as `.agents/board/board.py` from any working directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from remote import RemoteBoard  # noqa: E402
+from remote import RemoteBoard, board_home  # noqa: E402
 from store import (  # noqa: E402
     DEFAULT_LOCK_TTL_MINUTES,
     DEFAULT_STALE_MINUTES,
@@ -81,7 +82,10 @@ def _print_messages(messages: list[dict]) -> None:
         print("(no messages)")
         return
     for m in messages:
-        read_tag = "read" if m.get("is_read") else "UNREAD"
+        if "read_by" in m:
+            read_tag = f"read by {', '.join(m['read_by'])}" if m["read_by"] else "unread"
+        else:
+            read_tag = "read" if m.get("is_read") else "UNREAD"
         proj_tag = f"[{m['project']}] " if m.get("project") else ""
         subj = f" | {m['subject']}" if m["subject"] else ""
         reply = f" (reply to #{m['reply_to']})" if m["reply_to"] else ""
@@ -200,6 +204,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--important", action="store_true", help="Only direct, user, handoff and alert messages")
     sp.add_argument("--json", action="store_true")
 
+    sp = sub.add_parser("messages", help="Show all recent messages, newest first")
+    sp.add_argument("--limit", type=int, default=100)
+    sp.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("token", help="Create the access token that turns authentication on")
+    sp.add_argument("token_cmd", choices=["new"])
+
     sp = sub.add_parser("log", help="Show recent events from events.jsonl")
     sp.add_argument("--limit", type=int, default=30)
     sp.add_argument("--json", action="store_true")
@@ -207,9 +218,25 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _new_token() -> int:
+    path = board_home() / "token"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        print(f"A token already exists in {path}. Delete that file first to replace it.")
+        return 0
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(secrets.token_urlsafe(32) + "\n")
+    print(f"Wrote a new token to {path}. Restart the server to turn authentication on.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.cmd == "token":
+        return _new_token()
     try:
         url = os.environ.get("AGENT_BOARD_URL", "").strip()
         store = RemoteBoard(url) if url and not args.board_dir else BoardStore(args.board_dir)
@@ -283,6 +310,9 @@ def main(argv: list[str] | None = None) -> int:
                 args.agent, timeout_seconds=args.timeout, mark_read=args.mark_read, project=proj,
                 since_id=args.since_id, important_only=args.important,
             )
+            _print_json(msgs) if args.json else _print_messages(msgs)
+        elif args.cmd == "messages":
+            msgs = store.list_messages(limit=args.limit, project=proj)
             _print_json(msgs) if args.json else _print_messages(msgs)
         elif args.cmd == "log":
             events = store.read_events(args.limit, project=proj)

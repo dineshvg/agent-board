@@ -47,6 +47,8 @@ The write endpoints of the REST API check their fields the same way and answer 4
 
 With `AGENT_BOARD_URL` set, `board.py` uses that server instead of a local database.
 
+`./board.py messages` lists all messages, newest first (`--limit`, default 100), and `./board.py token new` creates an [access token](security.md#access-token). Neither is an MCP tool.
+
 `./board.py log` shows recent events from `events.jsonl` (`--limit`, default 30). It has no MCP tool.
 
 ## list_projects

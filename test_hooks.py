@@ -19,6 +19,11 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent
 sys.path[:0] = [str(ROOT), str(ROOT / "hooks")]
 
+# A token or token file of the person running the tests must not change the results.
+_HOME = tempfile.TemporaryDirectory()
+os.environ["AGENT_BOARD_HOME"] = _HOME.name
+os.environ.pop("AGENT_BOARD_TOKEN", None)
+
 import board_hook  # noqa: E402
 import install  # noqa: E402
 from store import BoardStore  # noqa: E402
@@ -201,6 +206,40 @@ class HookTests(unittest.TestCase):
         self._config("http://127.0.0.1:1")
         code, out, _ = self.run_hook("claude", "session-start")
         self.assertEqual((code, out), (0, ""))
+
+
+class TokenHookTests(unittest.TestCase):
+    def test_a_hook_reaches_a_board_that_needs_a_token(self) -> None:
+        token = "test-token-0123456789"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = BoardStore(base / "board", default_project="repo")
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(store, token=token))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            repo = base / "repo"
+            (repo / ".agents").mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            (repo / ".agents" / "board.json").write_text(json.dumps({"project": "repo", "url": url}))
+            home = base / "home"
+            home.mkdir()
+
+            def start() -> str:
+                payload = json.dumps({"cwd": str(repo), "session_id": "s1"})
+                out = io.StringIO()
+                with mock.patch("sys.stdin", io.StringIO(payload)), redirect_stdout(out), redirect_stderr(io.StringIO()):
+                    self.assertEqual(board_hook.main(["claude", "session-start"]), 0)
+                return out.getvalue()
+
+            try:
+                with mock.patch.object(board_hook, "HOME", home), \
+                        mock.patch.dict(os.environ, {"AGENT_BOARD_HOME": str(home)}):
+                    self.assertEqual(start(), "")
+                    (home / "token").write_text(token)
+                    self.assertIn("You are 'claude-", start())
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 class InstallTests(unittest.TestCase):

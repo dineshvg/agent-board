@@ -8,10 +8,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import sys
+import time
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,6 +31,7 @@ from mcp_core import (  # noqa: E402
     call_tool,
     handle_jsonrpc,
 )
+from remote import board_token  # noqa: E402
 from store import (  # noqa: E402
     DEFAULT_STALE_MINUTES,
     ConflictError,
@@ -36,6 +41,14 @@ from store import (  # noqa: E402
 )
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
+SESSION_COOKIE = "agent_board_session"
+SESSION_SECONDS = 30 * 24 * 60 * 60
+MIN_TOKEN_LENGTH = 16
+MIN_PASSWORD_LENGTH = 10
+PASSWORD_ROUNDS = 600_000
+# After this many wrong passwords within the window, passwords are refused until it passes.
+MAX_FAILED_LOGINS = 5
+FAILED_LOGIN_SECONDS = 60
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _TASK_ACTION_RE = re.compile(r"^/api/tasks/(\d+)/(claim|update)$")
 # POST path -> (MCP tool, success status)
@@ -671,6 +684,19 @@ DASHBOARD_HTML = r"""<!doctype html>
       <button class="icon-btn" id="refresh-btn" type="button" title="Refresh" aria-label="Refresh">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
       </button>
+      <button class="btn btn-text" id="set-password" type="button" hidden>Set password</button>
+      <button class="btn btn-text" id="sign-out" type="button" hidden>Sign out</button>
+      <dialog id="password-dialog" style="border:1px solid #8886; border-radius:8px; padding:20px;">
+        <form id="password-form" style="display:grid; gap:10px; width:300px;">
+          <strong>Set console password</strong>
+          <input id="password-new" type="password" autocomplete="new-password" minlength="10" required placeholder="New password (10+ characters)">
+          <input id="password-again" type="password" autocomplete="new-password" minlength="10" required placeholder="Repeat it">
+          <div class="chip-row" style="justify-content:flex-end;">
+            <button class="btn btn-text" id="password-cancel" type="button">Cancel</button>
+            <button class="btn btn-primary" type="submit">Save</button>
+          </div>
+        </form>
+      </dialog>
       <button class="icon-btn" id="theme-toggle" type="button" title="Toggle light/dark theme" aria-label="Toggle theme">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
       </button>
@@ -1080,9 +1106,36 @@ DASHBOARD_HTML = r"""<!doctype html>
         ...opts,
       });
       const data = await res.json().catch(() => ({}));
+      if (res.status === 401) location.reload(); // Back to the sign-in page.
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       return data;
     }
+
+    const passwordDialog = document.getElementById("password-dialog");
+    const passwordForm = document.getElementById("password-form");
+    document.getElementById("set-password").addEventListener("click", () => {
+      passwordForm.reset();
+      passwordDialog.showModal();
+    });
+    document.getElementById("password-cancel").addEventListener("click", () => passwordDialog.close());
+    passwordForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const password = document.getElementById("password-new").value.trim();
+      if (password !== document.getElementById("password-again").value.trim()) {
+        toast("The passwords differ");
+        return;
+      }
+      try {
+        await api("/password", { method: "POST", body: JSON.stringify({ password }) });
+        passwordDialog.close();
+        toast("Password saved");
+      } catch (e) { toast(e.message); }
+    });
+
+    document.getElementById("sign-out").addEventListener("click", async () => {
+      await api("/logout", { method: "POST", body: "{}" });
+      location.reload();
+    });
 
     const projectEl = document.getElementById("project-select");
     const filterEl = document.getElementById("agent-filter");
@@ -1289,9 +1342,13 @@ DASHBOARD_HTML = r"""<!doctype html>
     function renderMcp(mcp) {
       const origin = window.location.origin;
       const srv = mcp.server;
+      document.getElementById("sign-out").hidden = !srv.auth;
+      document.getElementById("set-password").hidden = !srv.auth;
+      const authHeaders = srv.auth ? { headers: { Authorization: "Bearer <your token>" } } : {};
       document.getElementById("http-snippet").textContent = JSON.stringify({
         url: `${origin}/mcp`,
         transport: "http (JSON-RPC 2.0 POST)",
+        ...authHeaders,
         server: `${srv.name} v${srv.version}`,
         protocols: srv.supported_protocols,
       }, null, 2);
@@ -1727,7 +1784,92 @@ def _allowed_host(entry: str) -> str:
     return _hostname(entry)
 
 
-def make_handler(store: BoardStore):
+LOGIN_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Board — Sign in</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; font: 14px system-ui, sans-serif; }
+    form { width: min(340px, 90vw); display: grid; gap: 12px; }
+    h1 { font-size: 20px; margin: 0; }
+    input, button { font: inherit; padding: 10px 12px; border-radius: 6px; border: 1px solid #8886; }
+    button { background: #1a73e8; border-color: #1a73e8; color: #fff; cursor: pointer; }
+    p { margin: 0; opacity: .7; }
+    #error { color: #d93025; opacity: 1; min-height: 1.2em; }
+  </style>
+</head>
+<body>
+  <form id="login">
+    <h1>Agent Board</h1>
+    <p>Enter your password, or the access token (AGENT_BOARD_TOKEN or ~/.agent-board/token).</p>
+    <input id="token" type="password" autocomplete="current-password" aria-label="Password or access token" required autofocus>
+    <button type="submit">Sign in</button>
+    <p id="error" role="alert"></p>
+  </form>
+  <script>
+    document.getElementById("login").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const res = await fetch("/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: document.getElementById("token").value.trim() }),
+      });
+      if (res.ok) location.reload();
+      else document.getElementById("error").textContent = (await res.json().catch(() => ({}))).error || "Sign-in failed.";
+    });
+  </script>
+</body>
+</html>
+"""
+
+
+def _password_hash(password: str, salt: bytes) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PASSWORD_ROUNDS)
+
+
+def make_handler(store: BoardStore, token: str = ""):
+    if token and len(token) < MIN_TOKEN_LENGTH:
+        raise ValueError(f"The access token needs at least {MIN_TOKEN_LENGTH} characters.")
+    secret = token.encode("utf-8")
+    # The console password is optional and only signs in the browser; agents use the token.
+    password_file = store.board_dir / "console_password"
+    failed_logins: list[float] = []
+
+    def stored_password() -> str:
+        try:
+            return password_file.read_text(encoding="ascii").strip()
+        except OSError:
+            return ""
+
+    def session_value() -> str:
+        # Proves knowledge of the token without containing it; a new password ends old sessions.
+        return hmac.new(secret, b"console" + stored_password().encode("ascii"), hashlib.sha256).hexdigest()
+
+    def set_password(password: str) -> None:
+        salt = secrets.token_bytes(16)
+        fd = os.open(password_file, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as fh:
+            fh.write(f"{salt.hex()}:{_password_hash(password, salt).hex()}\n")
+
+    def login_status(given: str) -> HTTPStatus:
+        if hmac.compare_digest(given.encode("utf-8"), secret):
+            return HTTPStatus.OK  # The token works even while passwords are locked out.
+        stored = stored_password()
+        if not stored:
+            return HTTPStatus.UNAUTHORIZED
+        now = time.monotonic()
+        failed_logins[:] = [t for t in failed_logins if now - t < FAILED_LOGIN_SECONDS]
+        if len(failed_logins) >= MAX_FAILED_LOGINS:
+            return HTTPStatus.TOO_MANY_REQUESTS
+        salt, _, digest = stored.partition(":")
+        if hmac.compare_digest(_password_hash(given, bytes.fromhex(salt)).hex(), digest):
+            return HTTPStatus.OK
+        failed_logins.append(now)
+        return HTTPStatus.UNAUTHORIZED
+
     extra = os.environ.get("AGENT_BOARD_ALLOWED_HOSTS", "")
     allowed_hosts = LOOPBACK_HOSTS | {name for name in map(_allowed_host, extra.split(",")) if name}
 
@@ -1748,20 +1890,58 @@ def make_handler(store: BoardStore):
             """Block DNS rebinding and cross-site requests. True if a response was sent."""
             host = self.headers.get("Host", "").strip().lower()
             origin = self.headers.get("Origin")
+            # Set by the browser, and pages can't forge it. Something in the browser may still
+            # rewrite Origin (dropping the port, say) on the console's own requests.
+            same_origin = self.headers.get("Sec-Fetch-Site") == "same-origin"
             if _hostname(host) not in allowed_hosts:
                 code, error = HTTPStatus.FORBIDDEN, "Host not allowed."
-            elif origin is not None and origin.strip().lower() != f"http://{host}":
+            elif origin is not None and origin.strip().lower() != f"http://{host}" and not same_origin:
                 code, error = HTTPStatus.FORBIDDEN, "Cross-origin requests are not allowed."
             elif self.command == "POST" and self.headers.get_content_type() != "application/json":
                 code, error = HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Content-Type must be application/json."
             else:
                 return False
-            # Drain the body so the client receives the response instead of a connection reset.
+            self.log_message(
+                "refused: %s host=%r origin=%r fetch-site=%r agent=%r", error, host[:120],
+                origin and origin[:120], self.headers.get("Sec-Fetch-Site"), self.headers.get("User-Agent", "")[:160],
+            )
+            self._drain()
+            self._send_json(code, {"error": error})
+            return True
+
+        def _drain(self) -> None:
+            """Read the body so the client receives the response instead of a connection reset."""
             length = self.headers.get("Content-Length", "")
             if length.isdigit() and int(length) <= MAX_BODY_BYTES:
                 self.rfile.read(int(length))
-            self._send_json(code, {"error": error})
-            return True
+
+        def _authorized(self) -> bool:
+            if not token:
+                return True
+            scheme, _, value = self.headers.get("Authorization", "").partition(" ")
+            if scheme.lower() == "bearer" and hmac.compare_digest(value.strip().encode("utf-8"), secret):
+                return True
+            for part in self.headers.get("Cookie", "").split(";"):
+                name, _, value = part.strip().partition("=")
+                if name == SESSION_COOKIE and hmac.compare_digest(value.encode("utf-8"), session_value().encode("ascii")):
+                    return True
+            return False
+
+        def _unauthorized(self) -> None:
+            self._drain()
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Missing or wrong access token."})
+
+        def _set_session(self, value: str, max_age: int) -> None:
+            raw = b'{"ok": true}'
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header(
+                "Set-Cookie", f"{SESSION_COOKIE}={value}; Max-Age={max_age}; Path=/; HttpOnly; SameSite=Strict"
+            )
+            self.end_headers()
+            self.wfile.write(raw)
 
         def _read_json(self) -> Any:
             raw_len = self.headers.get("Content-Length")
@@ -1790,7 +1970,7 @@ def make_handler(store: BoardStore):
             qs = urllib.parse.parse_qs(parsed.query)
             try:
                 if parsed.path in ("/", "/index.html"):
-                    raw = DASHBOARD_HTML.encode("utf-8")
+                    raw = (DASHBOARD_HTML if self._authorized() else LOGIN_HTML).encode("utf-8")
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(raw)))
@@ -1801,10 +1981,14 @@ def make_handler(store: BoardStore):
                     return
 
                 if parsed.path == "/api/health":
-                    self._send_json(
-                        HTTPStatus.OK,
-                        {"ok": True, "board_dir": str(store.board_dir), "default_project": store.default_project},
-                    )
+                    health: dict[str, Any] = {"ok": True}
+                    if self._authorized():
+                        health |= {"board_dir": str(store.board_dir), "default_project": store.default_project}
+                    self._send_json(HTTPStatus.OK, health)
+                    return
+
+                if not self._authorized():
+                    self._unauthorized()
                     return
 
                 if parsed.path == "/api/projects":
@@ -1833,6 +2017,7 @@ def make_handler(store: BoardStore):
                             str(Path(__file__).resolve().parent / "mcp_server.py"),
                         ),
                         "tools": TOOLS,
+                        "auth": bool(token),
                     }
                     self._send_json(HTTPStatus.OK, info)
                     return
@@ -1868,7 +2053,33 @@ def make_handler(store: BoardStore):
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
             try:
+                if token and parsed.path == "/logout":
+                    self._drain()
+                    self._set_session("", 0)
+                    return
+                if token and parsed.path == "/login":
+                    body = self._read_json()
+                    given = str(body.get("token", "")) if isinstance(body, dict) else ""
+                    code = login_status(given)
+                    if code == HTTPStatus.OK:
+                        self._set_session(session_value(), SESSION_SECONDS)
+                    elif code == HTTPStatus.TOO_MANY_REQUESTS:
+                        self._send_json(code, {"error": "Too many wrong passwords. Wait a minute."})
+                    else:
+                        self._send_json(code, {"error": "Wrong password or access token."})
+                    return
+                if not self._authorized():
+                    self._unauthorized()
+                    return
+
                 data = self._read_json()
+                if token and parsed.path == "/password":
+                    password = str(data.get("password", "")) if isinstance(data, dict) else ""
+                    if len(password) < MIN_PASSWORD_LENGTH:
+                        raise ValidationError(f"The password needs at least {MIN_PASSWORD_LENGTH} characters.")
+                    set_password(password)
+                    self._set_session(session_value(), SESSION_SECONDS)
+                    return
                 if parsed.path == "/mcp":
                     if not isinstance(data, dict):
                         self._send_json(
@@ -1929,8 +2140,20 @@ def main() -> int:
     parser.add_argument("--board-dir", default=None)
     args = parser.parse_args()
 
+    token = board_token()
+    if not token and args.host not in LOOPBACK_HOSTS:
+        if os.environ.get("AGENT_BOARD_ALLOW_NO_TOKEN") != "1":
+            print(f"Refusing to listen on '{args.host}' without an access token. Set AGENT_BOARD_TOKEN.", file=sys.stderr)
+            return 2
+        print(f"Warning: listening on {args.host} without an access token.", file=sys.stderr)
+
     store = BoardStore(args.board_dir)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(store))
+    try:
+        handler = make_handler(store, token)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    server = ThreadingHTTPServer((args.host, args.port), handler)
     print(f"Agent Board Console & MCP listening on http://{args.host}:{args.port} (db: {store.db_path})", flush=True)
     try:
         server.serve_forever()

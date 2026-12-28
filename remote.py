@@ -7,14 +7,36 @@ they read and write what the console shows.
 from __future__ import annotations
 
 import json
+import os
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 from store import BoardError
 
 DEFAULT_TIMEOUT = 10.0
+
+
+def board_home() -> Path:
+    return Path(os.environ.get("AGENT_BOARD_HOME", "~/.agent-board")).expanduser()
+
+
+def board_token() -> str:
+    """The shared access token, or "" when the board has none."""
+    token = os.environ.get("AGENT_BOARD_TOKEN", "").strip()
+    if token:
+        return token
+    try:
+        return (board_home() / "token").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def auth_headers() -> dict[str, str]:
+    token = board_token()
+    return {"Authorization": f"Bearer {token}"} if token else {}
 
 
 class RemoteBoard:
@@ -27,12 +49,16 @@ class RemoteBoard:
         req = urllib.request.Request(
             self.url + path,
             data=None if body is None else json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json", "X-MCP-Client": self.client},
+            headers={"Content-Type": "application/json", "X-MCP-Client": self.client, **auth_headers()},
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                raise BoardError(
+                    "The board needs its access token: set AGENT_BOARD_TOKEN or put it in ~/.agent-board/token."
+                ) from exc
             raise BoardError(f"Board server refused the request: {exc.code} {exc.reason}") from exc
         except (OSError, ValueError) as exc:
             raise BoardError(f"No usable board server at {self.url}: {exc}") from exc
@@ -120,6 +146,10 @@ class RemoteBoard:
             "wait_for_message", timeout=timeout_seconds + self.timeout,
             agent=agent, timeout_seconds=timeout_seconds, **more,
         )
+
+    def list_messages(self, agent: str | None = None, limit: int = 100, project: str | None = None) -> Any:
+        query = {"limit": limit} | ({"agent": agent} if agent else {}) | ({"project": project} if project else {})
+        return self._request("/api/messages?" + urllib.parse.urlencode(query))
 
     def read_events(self, limit: int = 30, project: str | None = None) -> Any:
         query = {"limit": limit} | ({"project": project} if project else {})
