@@ -32,7 +32,7 @@ HANDOFF_WINDOW_SECONDS = 5 * 60 * 60
 NO_CHECKPOINT = "No checkpoint saved. Check the branch, git status and the board messages."
 
 # A message or task for one of these names goes to every session of that tool.
-KNOWN_TOOLS = ("claude", "agy", "opencode", "copilot")
+KNOWN_TOOLS = ("claude", "agy", "opencode", "copilot", "codex")
 RESERVED_NAMES = ("all", "human", *KNOWN_TOOLS)
 # Sessions that ended or went quiet are dropped from the agent list after this long.
 ENDED_AGENT_SECONDS = 24 * 60 * 60

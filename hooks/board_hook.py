@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Connects coding agents' own hooks to the board.
 
-Usage: board_hook.py <claude|agy|opencode> <event>, with the hook's JSON on stdin.
+Usage: board_hook.py <claude|agy|opencode|codex> <event>, with the hook's JSON on stdin.
 
 Every session gets its own name on the board, such as claude-maple, or the one
 set in AGENT_BOARD_AGENT.
@@ -476,10 +476,37 @@ def _opencode(hook: Hook, event: str) -> int:
     return 0
 
 
+def _codex(hook: Hook, event: str) -> int:
+    names = {"session-start": "SessionStart", "post-tool": "PostToolUse", "prompt": "UserPromptSubmit"}
+    if event == "model-request":
+        # Also comes for subagents: they use up the same allowance.
+        message = str(hook.payload.get("error") or "")
+        if hook.payload.get("status") == "failed" and is_limit_message(message):
+            hook.identify()
+            hook.limit_reached(resets_at_from(message, time.time()))
+    elif hook.payload.get("agent_id"):
+        # A subagent shares its parent's session. News it read would never reach the parent.
+        if event == "stop":
+            print("{}")
+    elif event in names:
+        text = hook.introduced(hook.context(session_start=event == "session-start"), event == "session-start")
+        if text:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": names[event], "additionalContext": text}}))
+    elif event == "stop":
+        text = ""
+        if not hook.payload.get("stop_hook_active"):
+            hook.identify()
+            text = hook.introduced(hook.news(), False)
+        print(json.dumps({"decision": "block", "reason": text} if text else {}))
+    elif event == "session-end":
+        hook.end()
+    return 0
+
+
 # What each tool expects on stdout when there is nothing to do.
 QUIET = {("agy", "session-start"): '{"injectSteps": []}', ("agy", "pre-invocation"): '{"injectSteps": []}',
-         ("agy", "stop"): '{"decision": "stop"}'}
-HANDLERS = {"claude": _claude, "agy": _agy, "opencode": _opencode}
+         ("agy", "stop"): '{"decision": "stop"}', ("codex", "stop"): "{}"}
+HANDLERS = {"claude": _claude, "agy": _agy, "opencode": _opencode, "codex": _codex}
 
 
 def main(argv: list[str]) -> int:
@@ -492,6 +519,8 @@ def main(argv: list[str]) -> int:
         if event == "statusline":
             print(status_line(payload))
             return 0
+        if event == "model-request" and payload.get("status") != "failed":
+            return 0  # Runs after every model request, so leave before doing any work.
         config = find_project(cwd_of(payload))
         if config and os.environ.get("AGENT_BOARD_HOOKS") != "off":
             return HANDLERS[tool](Hook(tool, payload, config), event)

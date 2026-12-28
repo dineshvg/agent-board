@@ -79,7 +79,7 @@ Gives a session its own agent name, such as `claude-maple`. The [hooks](handoffs
 
 | Argument | Required | Default | Notes |
 | --- | --- | --- | --- |
-| `tool` | yes | | `claude`, `agy`, `opencode`, ... |
+| `tool` | yes | | `claude`, `agy`, `opencode`, `codex`, ... |
 | `session` | no | none | The same project, tool and session get the same name again. Without it, every call gives a new name. |
 | `name` | no | the tool and a random word | A name you choose. If another session that has not ended has it, a number is added (`reviewer-2`). |
 | `branch`, `worktree` | no | | |
@@ -99,7 +99,7 @@ Errors: `name` is `all`, `human` or a tool name.
 
 ## Agents and tools
 
-A message or task addressed to a tool (`claude`, `agy`, `opencode`, `copilot`) reaches every agent of that tool. Each agent has its own read marks. To reach one, use its name.
+A message or task addressed to a tool (`claude`, `agy`, `opencode`, `copilot`, `codex`) reaches every agent of that tool. Each agent has its own read marks. To reach one, use its name.
 
 ## heartbeat
 

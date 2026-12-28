@@ -47,7 +47,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "required": ["tool"],
             "properties": {
-                "tool": {"type": "string", "description": "What you are: claude, agy, opencode, copilot, ..."},
+                "tool": {"type": "string", "description": "What you are: claude, agy, opencode, copilot, codex, ..."},
                 "session": {"type": "string", "description": "Your session ID. The same session gets the same name."},
                 "name": {"type": "string", "description": "A name the user chose for this session."},
                 "branch": {"type": "string"},
@@ -64,7 +64,7 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["agent"],
             "properties": {
                 "agent": {"type": "string", "description": "Your own agent name, such as claude-maple."},
-                "tool": {"type": "string", "description": "What you are: claude, agy, opencode, copilot, ..."},
+                "tool": {"type": "string", "description": "What you are: claude, agy, opencode, copilot, codex, ..."},
                 "status": {"type": "string", "enum": list(VALID_AGENT_STATUSES), "default": "active"},
                 "branch": {"type": "string"},
                 "worktree": {"type": "string"},
@@ -545,7 +545,7 @@ def handle_jsonrpc(
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": SERVER_INFO,
                 "instructions": (
-                    "Shared project-scoped coordination board for local agents (agy, claude, opencode, copilot). "
+                    "Shared project-scoped coordination board for local agents (agy, claude, opencode, copilot, codex). "
                     "Pass optional 'project' to scope operations to a repo (or 'global' for shared hardware locks). "
                     "Every session has its own agent name. Use the name the board gave you; if it gave none, call "
                     "register_agent once. Don't use a bare tool name such as 'claude' as your own: as a recipient "

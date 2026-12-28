@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import time
 from pathlib import Path
@@ -17,7 +18,7 @@ from typing import Any
 
 SOURCE = Path(__file__).resolve().parent
 MARK = "board_hook.py"
-AGENTS = ("claude", "agy", "opencode")
+AGENTS = ("claude", "agy", "opencode", "codex")
 
 
 class Installer:
@@ -49,12 +50,9 @@ class Installer:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
-    def claude(self, remove: bool) -> Path:
-        path = self.home / ".claude" / "settings.json"
-        data = self._read(path)
-        before = json.dumps(data, sort_keys=True)
-        hooks = data.get("hooks", {})
-        # Drop our own earlier entries first, so installing twice adds nothing.
+    @staticmethod
+    def _drop_ours(hooks: dict[str, Any]) -> None:
+        """Drop our own earlier entries first, so installing twice adds nothing."""
         for event in list(hooks):
             groups = []
             for group in hooks[event]:
@@ -65,6 +63,18 @@ class Installer:
                 hooks[event] = groups
             else:
                 del hooks[event]
+
+    def _tool_home(self, variable: str, folder: str) -> Path:
+        """A tool's own directory, which its environment variable can move."""
+        moved = os.environ.get(variable, "").strip() if self.home == Path.home() else ""
+        return Path(moved).expanduser() if moved else self.home / folder
+
+    def claude(self, remove: bool) -> Path:
+        path = self.home / ".claude" / "settings.json"
+        data = self._read(path)
+        before = json.dumps(data, sort_keys=True)
+        hooks = data.get("hooks", {})
+        self._drop_ours(hooks)
         if MARK in data.get("statusLine", {}).get("command", ""):
             del data["statusLine"]
         if not remove:
@@ -119,6 +129,32 @@ class Installer:
             text = (SOURCE / "opencode-plugin.js").read_text(encoding="utf-8")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text.replace("__BOARD_HOOK__", str(self.script)), encoding="utf-8")
+        return path
+
+    def codex(self, remove: bool) -> Path:
+        path = self._tool_home("CODEX_HOME", ".codex") / "hooks.json"
+        data = self._read(path)
+        before = json.dumps(data, sort_keys=True)
+        hooks = data.get("hooks", {})
+        self._drop_ours(hooks)
+        if not remove:
+            for event, name, timeout in (
+                ("SessionStart", "session-start", 30),
+                ("UserPromptSubmit", "prompt", 30),
+                ("PostToolUse", "post-tool", 30),
+                ("PostModelRequest", "model-request", 30),
+                ("Stop", "stop", 30),
+                ("SessionEnd", "session-end", 3),  # The most Codex allows.
+            ):
+                entry = {"type": "command", "command": self.command("codex", name), "timeout": timeout}
+                hooks.setdefault(event, []).append({"hooks": [entry]})
+            print("Codex runs new or changed hooks only after you trust them: open /hooks in Codex.")
+        if hooks:
+            data["hooks"] = hooks
+        else:
+            data.pop("hooks", None)
+        if json.dumps(data, sort_keys=True) != before:
+            self._write(path, data)
         return path
 
 

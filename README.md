@@ -11,7 +11,7 @@ Zero-dependency local coordination hub for multi-agent workflows (SQLite + CLI +
 - `mcp_core.py`: Shared JSON-RPC 2.0 MCP tool definitions and dispatcher.
 - `mcp_server.py`: Stdio MCP server — talks directly to `board.db`, or forwards to `AGENT_BOARD_URL/mcp` when Docker/HTTP is running.
 - `board.py`: CLI wrapper for quick shell use. With `AGENT_BOARD_URL` set it uses that server.
-- `hooks/`: connects Claude Code, Antigravity and OpenCode, so agents hand work over at their usage limit and hear about updates. See [limits, handoffs and updates](docs/handoffs.md).
+- `hooks/`: connects Claude Code, Antigravity, OpenCode and Codex, so agents hand work over at their usage limit and hear about updates. See [limits, handoffs and updates](docs/handoffs.md).
 - `Dockerfile` + `compose.yaml`: Containerized server bound to `127.0.0.1:8787` with a persistent Docker volume (`agent_board_data`).
 
 ## Run with Docker (recommended)
