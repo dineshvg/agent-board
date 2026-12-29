@@ -69,13 +69,14 @@ def wake(board: Any, tool: str, title: str, details: str, creator: str, director
         return f"{name}: a background {tool} is already running. It is offered the task next time."
     prompt = (
         f"You were woken to do one task on the agent board (project {project}): {name}, \"{title}\". "
-        f"Run the board with {board_script} -p {project} (AGENT_BOARD_URL is set). Claim the task, do it within "
+        f"Use the board's MCP tools if you have them, else {board_script} -p {project} (AGENT_BOARD_URL is set). "
+        f"Claim the task, do it within "
         f"the repository rules, then set it to done, or to blocked with the reason.\n{details}"
     )
     log = _home() / "wake" / f"{project}-{tool}-{time.strftime('%Y%m%d-%H%M%S')}.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     state.mkdir(parents=True, exist_ok=True)
-    values = {"{prompt}": prompt, "{board}": str(board_script)}
+    values = {"{prompt}": prompt, "{board}": str(board_script), "{board_dir}": str(board_script.parent)}
     args = []
     for part in command:
         for key, value in values.items():

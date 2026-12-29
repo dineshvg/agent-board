@@ -1,11 +1,26 @@
 {
-  "agy": ["agy", "--sandbox", "--dangerously-skip-permissions", "-p", "{prompt}"],
+  "agy": [
+    "agy",
+    "--sandbox",
+    "--dangerously-skip-permissions",
+    "-p",
+    "{prompt}"
+  ],
   "copilot": [
-    "copilot", "--no-ask-user",
-    "--allow-tool=write", "--allow-tool=shell({board}:*)",
-    "--allow-tool=shell(git status)", "--allow-tool=shell(git diff)", "--allow-tool=shell(git log)",
-    "--allow-tool=shell(git add)", "--allow-tool=shell(git commit)", "--allow-tool=shell(./gradlew:*)",
+    "copilot",
+    "--no-ask-user",
+    "--additional-mcp-config",
+    "{\"mcpServers\": {\"board-local\": {\"type\": \"local\", \"command\": \"python3\", \"args\": [\"{board_dir}/mcp_server.py\"], \"env\": {\"AGENT_BOARD_URL\": \"http://127.0.0.1:8787\"}, \"tools\": [\"*\"]}}}",
+    "--allow-tool=board-local",
+    "--allow-tool=write",
+    "--allow-tool=shell(git status)",
+    "--allow-tool=shell(git diff)",
+    "--allow-tool=shell(git log)",
+    "--allow-tool=shell(git add)",
+    "--allow-tool=shell(git commit)",
+    "--allow-tool=shell(./gradlew:*)",
     "--deny-tool=shell(git push)",
-    "-p", "{prompt}"
+    "-p",
+    "{prompt}"
   ]
 }
