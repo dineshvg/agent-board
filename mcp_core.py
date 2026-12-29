@@ -36,6 +36,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "stale_minutes": {"type": "integer", "default": DEFAULT_STALE_MINUTES},
                 "include_closed_tasks": {"type": "boolean", "default": False},
+                "include_archived": {"type": "boolean", "default": False},
             },
         },
     },
@@ -249,6 +250,55 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+TOOLS += [
+    {
+        "name": "agent_activity",
+        "description": "Counts of what each agent and tool reported: tasks finished and blocked, test results, "
+        "messages and background runs. They say what was reported, not how good it was.",
+        "inputSchema": {"type": "object", "properties": {"hours": {"type": "number", "description": "Omit for all time."}}},
+    },
+    {
+        "name": "list_runs",
+        "description": "Background runs of agents, newest first.",
+        "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 100}}},
+    },
+    {
+        "name": "report_run",
+        "description": "Used by 'board.py wake' to record a background run. Without run_id it starts one.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "run_id": {"type": "integer"},
+                "tool": {"type": "string"},
+                "task": {"type": "string"},
+                "title": {"type": "string"},
+                "log": {"type": "string"},
+                "status": {"type": "string"},
+                "exit_code": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "stop_run",
+        "description": "Ask for a background run to be ended. Only when the user wants it.",
+        "inputSchema": {"type": "object", "required": ["run_id"], "properties": {"run_id": {"type": "integer"}}},
+    },
+    {
+        "name": "archive_agent",
+        "description": "Hide an agent that is gone, or all inactive ones. Only when the user wants it.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {"type": "string", "description": "archive, unarchive or inactive"},
+                "agent": {"type": "string"},
+                "force": {"type": "boolean", "description": "Release its locks and reopen its tasks."},
+            },
+        },
+    },
+]
+
+
 def _attach_project_schema() -> None:
     for tool in TOOLS:
         if tool["name"] == "list_projects":
@@ -332,7 +382,34 @@ def call_tool(store: BoardStore, name: str, args: dict[str, Any], default_projec
             stale_minutes=int(args.get("stale_minutes", DEFAULT_STALE_MINUTES)),
             include_closed_tasks=bool(args.get("include_closed_tasks", False)),
             project=proj,
+            include_archived=bool(args.get("include_archived", False)),
         )
+    if name == "agent_activity":
+        return store.activity(project=proj, hours=_optional(float, args.get("hours")))
+    if name == "list_runs":
+        return store.list_runs(project=proj, limit=int(args.get("limit", 100)))
+    if name == "report_run":
+        if args.get("run_id") is not None:
+            return store.update_run(
+                int(args["run_id"]), str(args.get("status", "running")), _optional(int, args.get("exit_code"))
+            )
+        return store.start_run(
+            str(args.get("tool", "")), str(args.get("task", "")), str(args.get("title", "")),
+            str(args.get("log", "")), project=proj,
+        )
+    if name == "stop_run":
+        return store.stop_run(int(args["run_id"]))
+    if name == "archive_agent":
+        action = str(args["action"])
+        if action == "inactive":
+            return store.archive_inactive(project=proj)
+        if action not in ("archive", "unarchive"):
+            raise ValidationError("action must be archive, unarchive or inactive.")
+        if not args.get("agent"):
+            raise ValidationError("Missing required argument: agent")
+        if action == "unarchive":
+            return store.unarchive_agent(str(args["agent"]), project=proj)
+        return store.archive_agent(str(args["agent"]), project=proj, force=bool(args.get("force", False)))
     if name == "register_agent":
         return store.register_agent(
             tool=str(args["tool"]),

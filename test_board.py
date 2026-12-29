@@ -288,7 +288,7 @@ class BoardStoreTests(unittest.TestCase):
             conn.close()
 
             migrated = BoardStore(tmp, default_project="semantic-file-search")
-            status = migrated.get_status(project="semantic-file-search")
+            status = migrated.get_status(project="semantic-file-search", include_archived=True)
             self.assertEqual(len(status["agents"]), 1)
             self.assertEqual(status["agents"][0]["project"], "semantic-file-search")
             msgs = migrated.list_messages(project="semantic-file-search")
@@ -552,7 +552,7 @@ class AgentNameTests(unittest.TestCase):
         task = self.store.create_task("agy", "review", assigned_to="claude")
         self.assertEqual([t["id"] for t in self.store.list_tasks(assigned_to=second)], [task["id"]])
 
-    def test_old_sessions_are_dropped_unless_they_hold_something(self) -> None:
+    def test_old_sessions_are_archived_unless_they_hold_something(self) -> None:
         ended, holder, quiet = self.name("a"), self.name("b"), self.name("c")
         self.store.heartbeat("by-hand")
         self.store.lock_resource(holder, "emulator-5554")
@@ -560,9 +560,13 @@ class AgentNameTests(unittest.TestCase):
         self.age(ended, 2 * 86400)
         for name in (holder, quiet, "by-hand"):
             self.age(name, 8 * 86400)
-        self.name("d", name="newcomer")  # A generated name could reuse a dropped one.
+        self.name("d", name="newcomer")
         left = {a["name"] for a in self.store.get_status()["agents"]}
-        self.assertEqual(left & {ended, holder, quiet, "by-hand"}, {holder, "by-hand"})
+        self.assertEqual(left & {ended, holder, quiet, "by-hand"}, {holder})
+        kept = {a["name"]: a["archived"] for a in self.store.get_status(include_archived=True)["agents"]}
+        self.assertEqual([kept[n] for n in (ended, quiet, "by-hand", holder)], [True, True, True, False])
+        self.store.heartbeat(quiet)  # Coming back unarchives it.
+        self.assertIn(quiet, {a["name"] for a in self.store.get_status()["agents"]})
 
 
 class TaskNameTests(unittest.TestCase):
@@ -1148,6 +1152,67 @@ class AccessTokenTests(unittest.TestCase):
         for env in ({"AGENT_BOARD_TOKEN": TOKEN}, {"AGENT_BOARD_ALLOW_NO_TOKEN": "1"}):
             with self.subTest(env=sorted(env)), self.assertRaises(subprocess.TimeoutExpired):
                 start("0.0.0.0", **env)
+
+
+class HistoryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = BoardStore(self._tmp.name, default_project="repo")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def agents(self, **more):
+        return {a["name"] for a in self.store.get_status(**more)["agents"]}
+
+    def test_archiving_an_agent_that_holds_work_needs_force(self) -> None:
+        task = self.store.create_task("claude", "review")
+        self.store.claim_task("agy-fig", task["id"])
+        self.store.lock_resource("agy-fig", "emulator-5554")
+        with self.assertRaises(ConflictError):
+            self.store.archive_agent("agy-fig")
+        released = self.store.archive_agent("agy-fig", force=True)["released"]
+        self.assertEqual(len(released), 2)
+        self.assertNotIn("agy-fig", self.agents())
+        status = self.store.get_status()
+        self.assertEqual((status["locks"], status["tasks"][0]["status"], status["archived_count"]), ([], "open", 1))
+        self.store.unarchive_agent("agy-fig")
+        self.assertIn("agy-fig", self.agents())
+
+    def test_archive_inactive_leaves_busy_agents(self) -> None:
+        self.store.heartbeat("gone", status="ended")
+        self.store.heartbeat("here")
+        self.assertEqual([a["agent"] for a in self.store.archive_inactive()["archived"]], ["gone"])
+        self.assertEqual(self.agents(), {"here"})
+
+    def test_runs_stop_end_and_get_lost(self) -> None:
+        run = self.store.start_run("agy", "a-task", "A task", "/tmp/x.log")
+        self.assertTrue(self.store.stop_run(run["id"])["stop_requested"])
+        self.assertTrue(self.store.update_run(run["id"])["stop_requested"])
+        ended = self.store.update_run(run["id"], "stopped", -15)
+        self.assertEqual((ended["status"], ended["exit_code"]), ("stopped", -15))
+        self.assertEqual(self.store.update_run(run["id"], "succeeded")["status"], "stopped")
+        with self.assertRaises(ConflictError):
+            self.store.stop_run(run["id"])
+        quiet = self.store.start_run("copilot")
+        with self.store._write_tx() as conn:
+            conn.execute("UPDATE runs SET updated_at = updated_at - 600, started_at = started_at - 700")
+        self.assertEqual(self.store.list_runs()[0]["status"], "lost")
+        self.assertEqual(self.store.list_runs()[0]["id"], quiet["id"])
+
+    def test_activity_counts_what_was_reported(self) -> None:
+        name = self.store.register_agent("agy", session="s")["name"]
+        task = self.store.create_task("claude", "build")
+        self.store.claim_task(name, task["id"])
+        self.store.update_task(name, task["id"], "done", commit="abc1234", test_command="t", exit_code=0)
+        self.store.send_message(name, "claude", "done")
+        self.store.start_run("agy")
+        self.store.archive_agent(name)
+        report = self.store.activity(hours=24)
+        row = next(a for a in report["agents"] if a["agent"] == name)
+        self.assertEqual((row["done"], row["tests_passed"], row["messages"], row["archived"]), (1, 1, 1, True))
+        tool = next(t for t in report["tools"] if t["tool"] == "agy")
+        self.assertEqual((tool["done"], tool["runs"]), (1, 1))
 
 
 if __name__ == "__main__":

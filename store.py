@@ -20,6 +20,8 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Iterator
 
+from history import SCHEMA as HISTORY_SCHEMA, History
+
 VALID_AGENT_STATUSES = ("active", "waiting", "idle", "limited", "ended")
 VALID_TASK_STATUSES = ("open", "claimed", "blocked", "done", "cancelled")
 VALID_MESSAGE_KINDS = ("note", "question", "handoff", "ack", "alert")
@@ -40,8 +42,6 @@ NO_CHECKPOINT = "No checkpoint saved. Check the branch, git status and the board
 KNOWN_TOOLS = ("claude", "agy", "opencode", "copilot", "codex")
 RESERVED_NAMES = ("all", "human", *KNOWN_TOOLS)
 # Sessions that ended or went quiet are dropped from the agent list after this long.
-ENDED_AGENT_SECONDS = 24 * 60 * 60
-UNSEEN_AGENT_SECONDS = 7 * 24 * 60 * 60
 TASK_NAME_LENGTH = 40
 NAME_WORDS = (
     "acorn alder amber anchor apple aspen badger bamboo basil beacon birch bison bramble breeze brook "
@@ -145,7 +145,7 @@ def _lock_project(project: str, resource: str) -> str:
     return GLOBAL_PROJECT if any(fnmatchcase(resource, glob) for glob in DEVICE_GLOBS) else project
 
 
-class BoardStore:
+class BoardStore(History):
     def __init__(
         self,
         board_dir: Path | str | None = None,
@@ -316,6 +316,7 @@ class BoardStore:
             self._add_handoff_columns(conn)
             self._name_old_tasks(conn)
             self._move_device_locks(conn)
+            conn.executescript(HISTORY_SCHEMA)
             conn.executescript(
                 """
                 CREATE INDEX IF NOT EXISTS idx_messages_project_recipient
@@ -441,6 +442,7 @@ class BoardStore:
                 "tool": "TEXT",
                 "session": "TEXT",
                 "start_message_id": "INTEGER",
+                "archived_at": "REAL",
             },
             "tasks": {
                 "kind": "TEXT NOT NULL DEFAULT 'task'",
@@ -586,6 +588,7 @@ class BoardStore:
                 INSERT INTO agents (project, name, status, updated_at, updated_iso)
                 VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(project, name) DO UPDATE SET
+                    archived_at = NULL,
                     limit_used_percent = CASE WHEN agents.status = 'limited' THEN NULL ELSE agents.limit_used_percent END,
                     limit_resets_at = CASE WHEN agents.status = 'limited' THEN NULL ELSE agents.limit_resets_at END,
                     status = excluded.status,
@@ -600,6 +603,7 @@ class BoardStore:
             INSERT INTO agents (project, name, status, updated_at, updated_iso)
             VALUES (?, ?, 'active', ?, ?)
             ON CONFLICT(project, name) DO UPDATE SET
+                archived_at = NULL,
                 updated_at = excluded.updated_at,
                 updated_iso = excluded.updated_iso
             """,
@@ -675,6 +679,7 @@ class BoardStore:
                                     next_steps, limit_used_percent, limit_resets_at, tool)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(project, name) DO UPDATE SET
+                    archived_at = NULL,
                     tool = excluded.tool,
                     next_steps = excluded.next_steps,
                     limit_used_percent = excluded.limit_used_percent,
@@ -747,19 +752,6 @@ class BoardStore:
         return list(dict.fromkeys([agent, *(r["tool"] for r in rows), "all"]))
 
     @staticmethod
-    def _drop_old_sessions(conn: sqlite3.Connection, now: float) -> None:
-        conn.execute(
-            """
-            DELETE FROM agents
-            WHERE session IS NOT NULL
-              AND ((status = 'ended' AND updated_at < ?) OR updated_at < ?)
-              AND name NOT IN (SELECT owner FROM locks)
-              AND name NOT IN (SELECT claimed_by FROM tasks WHERE status = 'claimed' AND claimed_by IS NOT NULL)
-            """,
-            (now - ENDED_AGENT_SECONDS, now - UNSEEN_AGENT_SECONDS),
-        )
-
-    @staticmethod
     def _new_name(conn: sqlite3.Connection, tool: str) -> str:
         """A name nobody has used in any project, as 'global' locks are told apart by name."""
         used = {
@@ -785,7 +777,7 @@ class BoardStore:
         """The chosen name, numbered if another running session has it."""
         running = {
             row["name"]
-            for row in conn.execute("SELECT name FROM agents WHERE session IS NOT NULL AND status != 'ended'")
+            for row in conn.execute("SELECT name FROM agents WHERE session IS NOT NULL AND status != 'ended' AND archived_at IS NULL")
         }
         name, number = wanted, 1
         while name in running:
@@ -817,7 +809,7 @@ class BoardStore:
         iso = _utc_now_iso(now)
 
         with self._write_tx() as conn:
-            self._drop_old_sessions(conn, now)
+            self._archive_old_sessions(conn, now)
             mine = None
             if session:
                 mine = conn.execute(
@@ -827,7 +819,7 @@ class BoardStore:
                 agent = mine["name"]
                 conn.execute(
                     """
-                    UPDATE agents SET status = CASE WHEN status = 'ended' THEN 'active' ELSE status END,
+                    UPDATE agents SET status = CASE WHEN status = 'ended' THEN 'active' ELSE status END, archived_at = NULL,
                         branch = COALESCE(?, branch), worktree = COALESCE(?, worktree),
                         updated_at = ?, updated_iso = ?
                     WHERE project = ? AND name = ?
@@ -1591,12 +1583,14 @@ class BoardStore:
         stale_minutes: int = DEFAULT_STALE_MINUTES,
         include_closed_tasks: bool = False,
         project: str | None = None,
+        include_archived: bool = False,
     ) -> dict[str, Any]:
         proj = self._resolve_project(project, allow_all=True)
         now = time.time()
         stale_seconds = max(1, stale_minutes) * 60
         with self._write_tx() as conn:
             expired = self._reap_expired_locks(conn, now)
+            self._archive_old_sessions(conn, now)
             if proj == "all":
                 agent_rows = conn.execute("SELECT * FROM agents ORDER BY project ASC, name ASC").fetchall()
                 lock_rows = conn.execute("SELECT * FROM locks ORDER BY project ASC, resource ASC").fetchall()
@@ -1620,6 +1614,9 @@ class BoardStore:
                 )
 
             agents: list[dict[str, Any]] = []
+            archived_count = sum(1 for r in agent_rows if r["archived_at"])
+            if not include_archived:
+                agent_rows = [r for r in agent_rows if not r["archived_at"]]
             for r in agent_rows:
                 a_proj = r["project"]
                 name = r["name"]
@@ -1654,6 +1651,7 @@ class BoardStore:
                         "age_minutes": age_min,
                         "stale": (now - r["updated_at"]) > stale_seconds,
                         "unread_messages": unread,
+                        "archived": bool(r["archived_at"]),
                     }
                 )
 
@@ -1682,6 +1680,7 @@ class BoardStore:
             "default_project": self.default_project,
             "generated_at": _utc_now_iso(now),
             "agents": agents,
+            "archived_count": archived_count,
             "locks": locks,
             "tasks": tasks,
             "last_message_id": last_message_id,
