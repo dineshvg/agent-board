@@ -26,6 +26,7 @@ os.environ.pop("AGENT_BOARD_TOKEN", None)
 
 import board_hook  # noqa: E402
 import install  # noqa: E402
+import wake as wake_module  # noqa: E402
 from store import BoardStore  # noqa: E402
 from web_server import make_handler  # noqa: E402
 
@@ -405,6 +406,36 @@ class HookTests(unittest.TestCase):
         answer = json.loads(self.run_hook("copilot", "stop", sessionId="p1")[1])
         self.assertEqual(answer["decision"], "block")
         self.assertIn("your turn", answer["reason"])
+
+
+    def test_wake_starts_an_agent_only_when_none_is_waiting_and_as_the_user_allows(self) -> None:
+        home = Path(self._tmp.name) / "wakehome"
+        home.mkdir()
+        self._wake()
+
+        def give(title: str) -> str:
+            return wake_module.wake(self.store, "copilot", title, "only notes.md", "claude", self.repo,
+                                    "http://127.0.0.1:1", Path("/x/board.py"))
+
+        with mock.patch.dict(os.environ, {"AGENT_BOARD_HOME": str(home)}):
+            self.assertIn("has no command", give("first"))
+            seen = home / "seen"
+            script = f"import os,sys; open({str(seen)!r},'w').write(os.environ['AGENT_BOARD_PARK']+' '+sys.argv[1])"
+            (home / "wake.json").write_text(json.dumps({"copilot": [sys.executable, "-c", script, "{prompt}"]}))
+            self.assertIn("started copilot", give("second"))
+            for _ in range(100):
+                if seen.exists() and seen.read_text():
+                    break
+                time.sleep(0.05)
+            self.assertIn("off ", seen.read_text())
+            self.assertIn("only notes.md", seen.read_text())
+            (home / "state" / "park-repo-copilot-s1.pid").write_text(str(os.getpid()))
+            self.assertIn("waiting copilot", give("third"))
+        self.assertEqual(len(self.store.list_tasks()), 3)
+
+    def test_wake_needs_the_project_to_opt_in(self) -> None:
+        with self.assertRaises(ValueError):
+            wake_module.wake(self.store, "copilot", "t", "", "claude", self.repo, "u", Path("/x/board.py"))
 
 
 class TokenHookTests(unittest.TestCase):

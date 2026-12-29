@@ -488,7 +488,7 @@ class Hook:
 
     def park(self) -> str:
         """Wait for a message or a task, in a project that wants that. "" lets the session stop."""
-        if not self.wake:
+        if not self.wake or os.environ.get("AGENT_BOARD_PARK") == "off":
             return ""
         marker = self._park_file()
         marker.parent.mkdir(parents=True, exist_ok=True)

@@ -61,6 +61,16 @@ Put each agent's task on the board and address it, so that its session stays lis
 
 Then start the session with the [example prompt](../examples/prompts/start-agent.md).
 
+## 6. Let one agent wake the others
+
+To start an agent that has no open session, set up [`wake.json`](handoffs.md#waking-an-agent-that-has-stopped) once per computer:
+
+```bash
+cp $AB/examples/wake.json ~/.agent-board/wake.json
+```
+
+Then ask the agent you are talking to: "wake copilot to write the UI notes".
+
 ## Git
 
 `.agents/board.json` is local to your computer: keep `.agents/` out of git, or commit only the skills if your team shares them.

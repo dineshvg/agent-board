@@ -1,0 +1,11 @@
+{
+  "agy": ["agy", "--sandbox", "--dangerously-skip-permissions", "-p", "{prompt}"],
+  "copilot": [
+    "copilot", "--no-ask-user",
+    "--allow-tool=write", "--allow-tool=shell({board}:*)",
+    "--allow-tool=shell(git status)", "--allow-tool=shell(git diff)", "--allow-tool=shell(git log)",
+    "--allow-tool=shell(git add)", "--allow-tool=shell(git commit)", "--allow-tool=shell(./gradlew:*)",
+    "--deny-tool=shell(git push)",
+    "-p", "{prompt}"
+  ]
+}
