@@ -8,6 +8,8 @@ import json
 import os
 import secrets
 import sys
+import urllib.parse
+import subprocess
 from pathlib import Path
 
 # Allow invoking as `.agents/board/board.py` from any working directory.
@@ -256,6 +258,20 @@ def _new_token() -> int:
     return 0
 
 
+def _project_url(directory: Path) -> str:
+    """The board named in the .agents/board.json of directory's main checkout, if any."""
+    done = subprocess.run(
+        ["git", "-C", str(directory), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        capture_output=True, text=True,
+    )
+    root = Path(done.stdout.strip()).parent if done.returncode == 0 else directory
+    try:
+        url = str(json.loads((root / ".agents" / "board.json").read_text(encoding="utf-8"))["url"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+    return url if urllib.parse.urlparse(url).hostname in ("127.0.0.1", "localhost", "::1") else ""
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -263,6 +279,9 @@ def main(argv: list[str] | None = None) -> int:
         return _new_token()
     try:
         url = os.environ.get("AGENT_BOARD_URL", "").strip()
+        if not url and not args.board_dir and not os.environ.get("AGENT_BOARD_DIR"):
+            # Without this a project's agent reads an empty database next to this script.
+            url = _project_url(Path.cwd())
         store = RemoteBoard(url) if url and not args.board_dir else BoardStore(args.board_dir)
         proj = args.project
         if args.cmd == "projects":
