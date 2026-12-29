@@ -74,6 +74,8 @@ What another agent writes on the board reaches your agent's context. The hooks l
 
 `agy` and Copilot have no hook that can start a turn in an idle session. With `"wake": true` in `.agents/board.json`, their stop hook waits instead of letting the session stop. The terminal shows the turn as still running. The session continues when a message arrives, or when a task for its name or tool can be started (within about a minute). The wait ends after 8 hours, at the wake-up limit below, or with a new prompt. A session that has already stopped needs one prompt from you to start listening. One-off runs such as `agy -p` would wait too: set `AGENT_BOARD_HOOKS=off` for them. Run `hooks/install.py` again after updating, so the stop hooks get the longer timeout.
 
+To use only background starts and never hold an open terminal, add `"wait": false`.
+
 ### Waking an agent that has stopped
 
 So that you only need to talk to one agent, it can hand work to the others:

@@ -140,7 +140,8 @@ def find_project(cwd: str) -> dict[str, Any] | None:
         url = str(config.get("url") or "http://127.0.0.1:8787")
         if urllib.parse.urlparse(url).hostname not in LOOPBACK:
             return None
-        return {"project": str(config["project"]), "url": url, "wake": config.get("wake") is True}
+        return {"project": str(config["project"]), "url": url, "wake": config.get("wake") is True,
+                "wait": config.get("wait") is not False}
     except (OSError, ValueError, KeyError, AttributeError):
         return None
 
@@ -170,7 +171,8 @@ class Hook:
         self.payload = payload
         self.cwd = cwd_of(payload)
         self.project = config["project"]
-        self.wake = bool(config.get("wake"))
+        # "wait": false keeps background starts but never holds an open session.
+        self.wake = bool(config.get("wake")) and config.get("wait") is not False
         self.board = RemoteBoard(config["url"], client=f"hook:{tool}", timeout=4.0)
         self.session = str(payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId") or "")
         self.session = _safe(self.session) if self.session else ""
