@@ -99,6 +99,17 @@ def _print_messages(messages: list[dict]) -> None:
             print(f"  {line}")
 
 
+def _print_activity(data: dict) -> None:
+    span = f"last {data['hours']:g} hours" if data["hours"] else "all time"
+    print(f"Project: {data['project']}, {span}. Counts of what was reported, not a measure of quality.")
+    columns = ("done", "blocked", "created", "tests_passed", "tests_failed", "messages")
+    for key, rows in (("tool", data["tools"]), ("agent", data["agents"])):
+        print(f"\n{key:24} " + " ".join(f"{c:>12}" for c in columns) + (f" {'runs':>6} {'run min':>8}" if key == "tool" else ""))
+        for row in rows:
+            extra = f" {row['runs']:>6} {row['run_seconds'] // 60:>8}" if key == "tool" else ""
+            print(f"{row[key]:24} " + " ".join(f"{row[c]:>12}" for c in columns) + extra)
+
+
 def _add_proof_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--commit", default=None, help="Hash of the commit you tested")
     sp.add_argument("--test-command", default=None, help="The test command you ran on it")
@@ -121,6 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("status", help="Show agents, active locks, and open tasks")
     sp.add_argument("--stale-minutes", type=int, default=DEFAULT_STALE_MINUTES)
     sp.add_argument("--all-tasks", action="store_true")
+    sp.add_argument("--archived", action="store_true", help="Include archived agents")
     sp.add_argument("--json", action="store_true")
 
     sp = sub.add_parser("register", help="Get your own agent name")
@@ -200,6 +212,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--from", dest="creator", required=True)
     sp.add_argument("--details", default="")
     sp.add_argument("--dir", default=".", help="Repository to work in")
+
+    sp = sub.add_parser("runs", help="Show background runs, newest first")
+    sp.add_argument("--limit", type=int, default=20)
+    sp.add_argument("--stop", type=int, default=None, metavar="RUN", help="Ask for this run to be ended")
+    sp.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("activity", help="Show what each agent and tool reported")
+    sp.add_argument("--hours", type=float, default=None, help="Default: all time")
+    sp.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("agent", help="Archive agents that are gone")
+    sp.add_argument("agent_cmd", choices=["archive", "unarchive", "archive-inactive"])
+    sp.add_argument("name", nargs="?")
+    sp.add_argument("--force", action="store_true", help="Release its locks and reopen its tasks")
+    sp.add_argument("--json", action="store_true")
 
     sp = sub.add_parser("post", help="Send a message to an agent or 'all'")
     sp.add_argument("--from", dest="sender", required=True)
@@ -296,7 +323,7 @@ def main(argv: list[str] | None = None) -> int:
                         f"open_tasks={p['open_tasks']} messages={p['messages']} mcp_clients={p['mcp_clients']}"
                     )
         elif args.cmd == "status":
-            data = store.get_status(stale_minutes=args.stale_minutes, include_closed_tasks=args.all_tasks, project=proj)
+            data = store.get_status(stale_minutes=args.stale_minutes, include_closed_tasks=args.all_tasks, project=proj, include_archived=args.archived)
             _print_json(data) if args.json else _print_status(data)
         elif args.cmd == "register":
             data = store.register_agent(args.tool, session=args.session, name=args.name, project=proj)
@@ -362,6 +389,38 @@ def main(argv: list[str] | None = None) -> int:
             except ValueError as exc:
                 print(f"Error: {exc}", file=sys.stderr)
                 return 2
+        elif args.cmd == "runs":
+            if args.stop is not None:
+                store.stop_run(args.stop)
+                print(f"Asked run {args.stop} to stop")
+            else:
+                runs = store.list_runs(project=proj, limit=args.limit)
+                if args.json:
+                    _print_json(runs)
+                elif not runs:
+                    print("(no runs)")
+                else:
+                    for r in runs:
+                        print(f"#{r['id']} [{r['project']}] {r['status']} {r['tool']} {r['task']} ({r['seconds'] // 60}m {r['seconds'] % 60}s) {r['log']}")
+        elif args.cmd == "activity":
+            data = store.activity(project=proj, hours=args.hours)
+            if args.json:
+                _print_json(data)
+            else:
+                _print_activity(data)
+        elif args.cmd == "agent":
+            if args.agent_cmd == "archive-inactive":
+                data = store.archive_inactive(project=proj)
+                _print_json(data) if args.json else print(f"Archived {len(data['archived'])} agent(s)")
+            elif not args.name:
+                print("Error: give the agent's name", file=sys.stderr)
+                return 2
+            else:
+                if args.agent_cmd == "archive":
+                    data = store.archive_agent(args.name, project=proj, force=args.force)
+                else:
+                    data = store.unarchive_agent(args.name, project=proj)
+                _print_json(data) if args.json else print(f"{args.agent_cmd.title()}d {data['agent']} in {data['project']}")
         elif args.cmd == "post":
             data = store.send_message(args.sender, args.recipient, args.body, args.subject, args.kind, args.reply_to, project=proj)
             _print_json(data) if args.json else print(f"Sent message #{data['id']} in {data['project']} ({data['sender']} -> {data['recipient']})")

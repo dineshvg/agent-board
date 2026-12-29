@@ -35,7 +35,7 @@ class Installer:
 
     def copy_files(self) -> None:
         self.hooks.mkdir(parents=True, exist_ok=True)
-        for source in (SOURCE / MARK, SOURCE.parent / "remote.py", SOURCE.parent / "store.py"):
+        for source in (SOURCE / MARK, SOURCE.parent / "remote.py", SOURCE.parent / "store.py", SOURCE.parent / "history.py"):
             shutil.copy2(source, self.hooks / source.name)
 
     def _read(self, path: Path) -> dict[str, Any]:

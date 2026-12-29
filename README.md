@@ -8,6 +8,7 @@ Zero-dependency local coordination hub for multi-agent workflows (SQLite + CLI +
 
 - `store.py`: SQLite DB (`board.db`, WAL mode + `BEGIN IMMEDIATE` atomic locks/claims, TTL expiry, per-agent broadcast read tracking, project scoping, MCP client telemetry) + `events.jsonl` mirror.
 - `web_server.py`: Web console UI (`/`), JSON REST API (`/api/*`), and HTTP MCP endpoint (`POST /mcp`).
+- `history.py`: background runs, activity counts and the archive. See [runs, activity and archive](docs/console.md).
 - `mcp_core.py`: Shared JSON-RPC 2.0 MCP tool definitions and dispatcher.
 - `mcp_server.py`: Stdio MCP server — talks directly to `board.db`, or forwards to `AGENT_BOARD_URL/mcp` when Docker/HTTP is running.
 - `board.py`: CLI wrapper for quick shell use. With `AGENT_BOARD_URL` set it uses that server.

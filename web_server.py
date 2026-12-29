@@ -60,6 +60,8 @@ _POST_ROUTES = {
     "/api/handoffs": ("hand_off", HTTPStatus.CREATED),
     "/api/messages": ("send_message", HTTPStatus.CREATED),
     "/api/messages/ack": ("ack_messages", HTTPStatus.OK),
+    "/api/runs/stop": ("stop_run", HTTPStatus.OK),
+    "/api/agents/archive": ("archive_agent", HTTPStatus.OK),
 }
 
 DASHBOARD_HTML = r"""<!doctype html>
@@ -126,6 +128,19 @@ DASHBOARD_HTML = r"""<!doctype html>
     }
     * { box-sizing: border-box; }
     html, body { height: 100%; }
+    .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+    .run-banner { border: 1px solid var(--primary); background: var(--primary-soft); border-radius: 8px; margin: 0 0 16px; overflow: hidden; }
+    .run-banner[hidden] { display: none; }
+    .run-banner-row { display: flex; align-items: center; gap: 12px; padding: 10px 14px; flex-wrap: wrap; }
+    .run-banner-row + .run-banner-row { border-top: 1px solid var(--border); }
+    .run-banner-text { flex: 1; min-width: 200px; }
+    .spinner { width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--primary); border-right-color: transparent; flex: none; animation: spin 0.9s linear infinite; display: inline-block; vertical-align: -2px; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) { .spinner { animation: none; border-right-color: var(--primary); } }
+    .bar-cell { display: flex; align-items: center; gap: 8px; min-width: 140px; }
+    .bar-track { flex: 1; height: 8px; background: var(--surface-alt); border-radius: 0 4px 4px 0; }
+    .bar-fill { display: block; height: 100%; background: var(--primary); border-radius: 0 4px 4px 0; }
+    .bar-value { min-width: 3ch; text-align: right; font-variant-numeric: tabular-nums; }
     body {
       margin: 0;
       font-family: var(--font-sans);
@@ -719,6 +734,19 @@ DASHBOARD_HTML = r"""<!doctype html>
         </span>
         <span class="nav-count" id="nav-agents">0</span>
       </button>
+      <button class="nav-item" data-view="runs" type="button">
+        <span class="nav-item-left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 3l14 9-14 9V3z"/></svg>
+          Background runs
+        </span>
+        <span class="nav-count" id="nav-runs">0</span>
+      </button>
+      <button class="nav-item" data-view="activity" type="button">
+        <span class="nav-item-left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
+          Activity
+        </span>
+      </button>
       <button class="nav-item" data-view="mcp" type="button">
         <span class="nav-item-left">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="6" rx="1"/><rect x="3" y="14" width="18" height="6" rx="1"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="17" r="1"/></svg>
@@ -773,6 +801,8 @@ DASHBOARD_HTML = r"""<!doctype html>
       </div>
 
       <div class="page-body">
+        <div class="run-banner" id="run-banner" hidden></div>
+        <div class="sr-only" role="status" id="run-announce"></div>
         <!-- OVERVIEW -->
         <div class="view active" id="view-overview">
           <div class="kpi-grid">
@@ -848,9 +878,42 @@ DASHBOARD_HTML = r"""<!doctype html>
           <section class="panel">
             <div class="panel-header">
               <h2 class="panel-title">Agents</h2>
-              <span class="muted" style="font-size:12px;">Heartbeat staleness threshold: 15 min</span>
+              <div class="chip-row">
+                <button class="chip active" type="button" data-agents="active" aria-pressed="true">Active</button>
+                <button class="chip" type="button" data-agents="archived" aria-pressed="false">Archived <span id="archived-count">0</span></button>
+                <button class="btn btn-text" type="button" id="archive-inactive">Archive all inactive</button>
+              </div>
             </div>
             <div class="table-wrap" id="agents-table"></div>
+          </section>
+        </div>
+
+        <!-- BACKGROUND RUNS -->
+        <div class="view" id="view-runs">
+          <section class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Background runs</h2>
+              <span class="muted" style="font-size:12px;">Newest first. The output stays in the log file on your computer.</span>
+            </div>
+            <div class="table-wrap" id="runs-table"></div>
+          </section>
+        </div>
+
+        <!-- ACTIVITY -->
+        <div class="view" id="view-activity">
+          <div class="chip-row" style="margin-bottom:12px;" role="group" aria-label="Time range">
+            <button class="chip" type="button" data-hours="24" aria-pressed="false">24 hours</button>
+            <button class="chip active" type="button" data-hours="168" aria-pressed="true">7 days</button>
+            <button class="chip" type="button" data-hours="0" aria-pressed="false">All time</button>
+          </div>
+          <p class="muted">Counts of what agents reported to the board. They say nothing about the quality of the work.</p>
+          <section class="panel">
+            <div class="panel-header"><h2 class="panel-title">By tool</h2></div>
+            <div class="table-wrap" id="activity-tools"></div>
+          </section>
+          <section class="panel">
+            <div class="panel-header"><h2 class="panel-title">By agent</h2></div>
+            <div class="table-wrap" id="activity-agents"></div>
           </section>
         </div>
 
@@ -1039,7 +1102,11 @@ DASHBOARD_HTML = r"""<!doctype html>
       tasks: ["Tasks", "Shared task queue with atomic claims and status tracking"],
       messages: ["Messages", "Direct and broadcast messages with per-agent read receipts"],
       events: ["Audit Log", "Append-only event stream mirrored to events.jsonl"],
+      runs: ["Background runs", "Agents started by the board, working out of sight"],
+      activity: ["Activity", "What each agent and tool reported"],
     };
+    let agentsFilter = "active";
+    let activityHours = 168;
 
     let currentView = "overview";
     let msgKindFilter = "all";
@@ -1087,6 +1154,24 @@ DASHBOARD_HTML = r"""<!doctype html>
     for (const b of document.querySelectorAll("[data-goto]")) {
       b.addEventListener("click", () => switchView(b.dataset.goto));
     }
+    function chooseChip(chosen, attribute) {
+      for (const x of document.querySelectorAll(`[${attribute}]`)) {
+        x.classList.toggle("active", x === chosen);
+        x.setAttribute("aria-pressed", String(x === chosen));
+      }
+    }
+    for (const c of document.querySelectorAll("[data-agents]")) {
+      c.addEventListener("click", () => { agentsFilter = c.dataset.agents; chooseChip(c, "data-agents"); if (lastData) renderAll(lastData); });
+    }
+    for (const c of document.querySelectorAll("[data-hours]")) {
+      c.addEventListener("click", () => { activityHours = Number(c.dataset.hours); chooseChip(c, "data-hours"); refresh(); });
+    }
+    document.getElementById("archive-inactive").addEventListener("click", async () => {
+      if (!confirm("Archive every agent that has ended or gone quiet and holds no lock or task?")) return;
+      const project = currentProject || (lastData && lastData.projectsResp.default_project);
+      const res = await postAction("/api/agents/archive", { action: "inactive", project }, "Archived inactive agents");
+      if (!res.ok) toast(res.error);
+    });
     for (const c of document.querySelectorAll("#kind-chips .chip")) {
       c.addEventListener("click", () => {
         msgKindFilter = c.dataset.kind;
@@ -1366,11 +1451,12 @@ DASHBOARD_HTML = r"""<!doctype html>
             ? el("span", { class: "pill err", text: `${a.unread_messages} unread` })
             : el("span", { class: "muted", text: "0" })),
           el("td", { class: "mono muted", text: `${a.age_minutes}m ago` }),
+          el("td", {}, archiveButton(a)),
         );
       });
       mountTable(
         targetId,
-        ["Agent", "Project", "Status", "Branch", "Worktree", "Summary", "Unread", "Last seen"],
+        ["Agent", "Project", "Status", "Branch", "Worktree", "Summary", "Unread", "Last seen", ""],
         rows,
         "No agents match the current filter."
       );
@@ -1653,9 +1739,132 @@ DASHBOARD_HTML = r"""<!doctype html>
       mountTable("events-table", ["Timestamp", "Project", "Event", "Actor", "Payload"], rows, "No events recorded yet.");
     }
 
+    function duration(seconds) {
+      if (seconds < 60) return `${seconds}s`;
+      const minutes = Math.floor(seconds / 60);
+      return minutes < 60 ? `${minutes}m ${seconds % 60}s` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+    }
+
+    async function postAction(path, body, done) {
+      const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return { ok: false, status: res.status, error: data.error || res.statusText };
+      if (done) toast(done);
+      refresh();
+      return { ok: true };
+    }
+
+    function stopButton(run) {
+      return el("button", {
+        class: "btn btn-text", type: "button", "aria-label": `Stop run ${run.id}: ${run.title || run.task}`,
+        disabled: run.stop_requested ? "disabled" : null, text: run.stop_requested ? "Stopping…" : "Stop",
+        onclick: async () => {
+          if (!confirm(`Stop the background ${run.tool} working on '${run.title || run.task}'?`)) return;
+          const res = await postAction("/api/runs/stop", { run_id: run.id }, "Stop requested");
+          if (!res.ok) toast(res.error);
+        },
+      });
+    }
+
+    const RUN_STATES = {
+      running: ["", ""], succeeded: ["ok", "✓ "], failed: ["err", "✕ "], stopped: ["warn", "■ "], lost: ["warn", "? "],
+    };
+
+    function renderRuns(runs) {
+      const running = runs.filter(r => r.status === "running");
+      document.getElementById("nav-runs").textContent = running.length;
+
+      const banner = document.getElementById("run-banner");
+      banner.hidden = !running.length;
+      banner.replaceChildren(...running.map(r => el("div", { class: "run-banner-row" },
+        el("span", { class: "spinner", "aria-hidden": "true" }),
+        el("div", { class: "run-banner-text" },
+          el("strong", { text: `${r.tool} is working in the background` }),
+          el("div", { class: "muted", text: `${r.title || r.task} · ${r.project} · ${duration(r.seconds)}` })),
+        el("button", { class: "btn btn-text", type: "button", text: "View", onclick: () => switchView("runs") }),
+        stopButton(r))));
+      const announce = running.length ? `${running.length} background run${running.length > 1 ? "s" : ""} in progress` : "No background work";
+      const node = document.getElementById("run-announce");
+      if (node.textContent !== announce) node.textContent = announce;
+
+      const rows = runs.map(r => {
+        const [cls, icon] = RUN_STATES[r.status] || ["", ""];
+        return el("tr", {},
+          el("td", {}, el("span", { class: `pill ${cls}` },
+            r.status === "running" ? el("span", { class: "spinner", "aria-hidden": "true", style: "margin-right:6px;" }) : null,
+            `${icon}${r.status}`)),
+          el("td", {}, el("strong", { text: r.title || r.task || "—" }), el("div", { class: "mono muted", text: r.task })),
+          el("td", {}, el("span", { class: "pill", text: r.tool })),
+          el("td", {}, el("span", { class: "pill primary", text: r.project })),
+          el("td", { class: "mono muted", text: shortTime(r.started_iso) }),
+          el("td", { class: "mono", text: duration(r.seconds) }),
+          el("td", { class: "mono muted", text: r.exit_code == null ? "—" : String(r.exit_code) }),
+          el("td", { class: "mono muted truncate", title: r.log, text: r.log || "—" }),
+          el("td", {}, r.status === "running" ? stopButton(r) : null));
+      });
+      mountTable("runs-table", ["Status", "Task", "Tool", "Project", "Started", "Duration", "Exit", "Log", ""], rows,
+        "No background runs yet. 'board.py wake' starts one.");
+    }
+
+    function barCell(value, max) {
+      const width = max ? Math.round((value / max) * 100) : 0;
+      return el("div", { class: "bar-cell" },
+        el("span", { class: "bar-track", "aria-hidden": "true" }, el("span", { class: "bar-fill", style: `width:${width}%;` })),
+        el("span", { class: "bar-value", text: String(value) }));
+    }
+
+    function renderActivity(activity) {
+      const number = v => el("td", { class: "mono", text: String(v) });
+      const maxTool = Math.max(0, ...activity.tools.map(t => t.done));
+      mountTable("activity-tools",
+        ["Tool", "Tasks done", "Blocked", "Created", "Tests passed", "Tests failed", "Messages", "Background runs", "Run time", "Agents"],
+        activity.tools.map(t => el("tr", {},
+          el("td", {}, el("strong", { text: t.tool })), el("td", {}, barCell(t.done, maxTool)),
+          number(t.blocked), number(t.created), number(t.tests_passed), number(t.tests_failed), number(t.messages),
+          number(t.runs), number(duration(t.run_seconds)), number(t.agents))),
+        "Nothing reported in this time range.");
+      const maxAgent = Math.max(0, ...activity.agents.map(a => a.done));
+      mountTable("activity-agents",
+        ["Agent", "Tool", "Tasks done", "Blocked", "Created", "Tests passed", "Tests failed", "Messages", "Limit used"],
+        activity.agents.map(a => el("tr", {},
+          el("td", {}, el("strong", { text: a.agent }), a.archived ? el("span", { class: "pill", style: "margin-left:6px;", text: "archived" }) : null),
+          el("td", {}, a.tool), el("td", {}, barCell(a.done, maxAgent)),
+          number(a.blocked), number(a.created), number(a.tests_passed), number(a.tests_failed), number(a.messages),
+          number(a.limit_used_percent == null ? "—" : `${Math.round(a.limit_used_percent)}%`))),
+        "Nothing reported in this time range.");
+    }
+
+    async function archiveAgent(a) {
+      const body = { action: "archive", agent: a.name, project: a.project };
+      let res = await postAction("/api/agents/archive", body, `Archived ${a.name}`);
+      if (!res.ok && res.status === 409 && confirm(`${res.error}\n\nRelease its locks, reopen its tasks and archive it?`)) {
+        res = await postAction("/api/agents/archive", { ...body, force: true }, `Archived ${a.name}`);
+      } else if (!res.ok && res.status !== 409) {
+        toast(res.error);
+      }
+    }
+
+    function archiveButton(a) {
+      const archive = !a.archived;
+      return el("button", {
+        class: "btn btn-text", type: "button", text: archive ? "Archive" : "Unarchive",
+        "aria-label": `${archive ? "Archive" : "Unarchive"} ${a.name}`,
+        onclick: async () => {
+          if (archive) return archiveAgent(a);
+          const res = await postAction("/api/agents/archive", { action: "unarchive", agent: a.name, project: a.project }, `Unarchived ${a.name}`);
+          if (!res.ok) toast(res.error);
+        },
+      });
+    }
+
     function renderAll(data) {
       lastData = data;
-      const { projectsResp, status, messages, events, mcp } = data;
+      const { projectsResp, messages, events, mcp, runs, activity } = data;
+      const everyone = data.status.agents;
+      const status = { ...data.status, agents: everyone.filter(a => !a.archived) };
+      document.getElementById("archived-count").textContent = data.status.archived_count;
+      renderRuns(runs);
+      renderActivity(activity);
       updateProjectOptions(projectsResp);
       updateFilterOptions(status.agents);
       const activeAgents = status.agents.filter(a => !a.stale && a.status !== "ended").length;
@@ -1681,7 +1890,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 
       renderUsage(status.agents);
       renderAgents(status.agents, "ov-agents", true);
-      renderAgents(status.agents, "agents-table", false);
+      renderAgents(agentsFilter === "archived" ? everyone.filter(a => a.archived) : status.agents, "agents-table", false);
       renderMcp(mcp);
       renderLocks(status.locks, "ov-locks", false);
       renderLocks(status.locks, "locks-table", true);
@@ -1698,13 +1907,15 @@ DASHBOARD_HTML = r"""<!doctype html>
         const projectsResp = await api("/api/projects");
         updateProjectOptions(projectsResp);
         const p = encodeURIComponent(currentProject || projectsResp.default_project);
-        const [status, messages, events, mcp] = await Promise.all([
-          api(`/api/status?project=${p}&all_tasks=${closed}`),
+        const [status, messages, events, mcp, runs, activity] = await Promise.all([
+          api(`/api/status?project=${p}&all_tasks=${closed}&archived=1`),
           api(`/api/messages?project=${p}&agent=${encodeURIComponent(f.startsWith("tool:") ? "all" : f)}&limit=100`),
           api(`/api/events?project=${p}&limit=60`),
           api(`/api/mcp?project=${p}&limit=50`),
+          api(`/api/runs?project=${p}&limit=100`),
+          api(`/api/activity?project=${p}&hours=${activityHours}`),
         ]);
-        lastData = { projectsResp, status, messages, events, mcp };
+        lastData = { projectsResp, status, messages, events, mcp, runs, activity };
         renderAll(lastData);
       } catch (e) {
         document.getElementById("conn-dot").className = "dot err";
@@ -2047,7 +2258,21 @@ def make_handler(store: BoardStore, token: str = ""):
                 if parsed.path == "/api/status":
                     stale = int(qs.get("stale_minutes", [str(DEFAULT_STALE_MINUTES)])[0])
                     all_tasks = qs.get("all_tasks", ["0"])[0] in ("1", "true", "yes")
-                    self._send_json(HTTPStatus.OK, store.get_status(stale, all_tasks, project=project))
+                    archived = qs.get("archived", ["0"])[0] in ("1", "true", "yes")
+                    self._send_json(
+                        HTTPStatus.OK,
+                        store.get_status(stale, all_tasks, project=project, include_archived=archived),
+                    )
+                    return
+
+                if parsed.path == "/api/runs":
+                    limit = int(qs.get("limit", ["100"])[0])
+                    self._send_json(HTTPStatus.OK, store.list_runs(project=project, limit=limit))
+                    return
+
+                if parsed.path == "/api/activity":
+                    hours = float(qs.get("hours", ["0"])[0])
+                    self._send_json(HTTPStatus.OK, store.activity(project=project, hours=hours or None))
                     return
 
                 if parsed.path == "/api/mcp":

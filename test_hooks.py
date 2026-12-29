@@ -433,6 +433,37 @@ class HookTests(unittest.TestCase):
             self.assertIn("waiting copilot", give("third"))
         self.assertEqual(len(self.store.list_tasks()), 3)
 
+    def test_a_background_run_is_on_the_board_and_can_be_stopped(self) -> None:
+        log = str(Path(self._tmp.name) / "run.log")
+
+        def spec(script: str) -> dict:
+            return {"args": [sys.executable, "-c", script], "cwd": self._tmp.name, "log": log, "project": "repo",
+                    "tool": "agy", "task": "t", "title": "T", "env": {}}
+
+        self.assertEqual(wake_module.supervise(spec("print('hi')"), self.store, check_seconds=0.05), "succeeded")
+        self.assertEqual(Path(log).read_text().strip(), "hi")
+        self.assertEqual(wake_module.supervise(spec("raise SystemExit(3)"), self.store, check_seconds=0.05), "failed")
+        slow = spec("import time; time.sleep(30)")
+        self.assertEqual(
+            wake_module.supervise(slow, self.store, run_seconds=0.2, check_seconds=0.05), "stopped"
+        )
+        results = {}
+        worker = threading.Thread(
+            target=lambda: results.update(end=wake_module.supervise(slow, self.store, check_seconds=0.05))
+        )
+        worker.start()
+        for _ in range(200):
+            running = [r for r in self.store.list_runs(project="repo") if r["status"] == "running"]
+            if running:
+                self.store.stop_run(running[0]["id"])
+                break
+            time.sleep(0.05)
+        worker.join(20)
+        self.assertEqual(results.get("end"), "stopped")
+        self.assertEqual(
+            [r["status"] for r in self.store.list_runs(project="repo")], ["stopped", "stopped", "failed", "succeeded"]
+        )
+
     def test_wake_needs_the_project_to_opt_in(self) -> None:
         with self.assertRaises(ValueError):
             wake_module.wake(self.store, "copilot", "t", "", "claude", self.repo, "u", Path("/x/board.py"))

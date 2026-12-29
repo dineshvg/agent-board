@@ -80,10 +80,36 @@ class RemoteBoard:
     def list_projects(self) -> Any:
         return self.call("list_projects")
 
-    def get_status(self, stale_minutes: int = 15, include_closed_tasks: bool = False, project: str | None = None) -> Any:
+    def get_status(self, stale_minutes: int = 15, include_closed_tasks: bool = False, project: str | None = None,
+                   include_archived: bool = False) -> Any:
         return self.call(
-            "board_status", stale_minutes=stale_minutes, include_closed_tasks=include_closed_tasks, project=project
+            "board_status", stale_minutes=stale_minutes, include_closed_tasks=include_closed_tasks,
+            include_archived=include_archived, project=project,
         )
+
+    def activity(self, project: str | None = None, hours: float | None = None) -> Any:
+        return self.call("agent_activity", project=project, hours=hours)
+
+    def list_runs(self, project: str | None = None, limit: int = 100) -> Any:
+        return self.call("list_runs", project=project, limit=limit)
+
+    def start_run(self, tool: str, task: str = "", title: str = "", log: str = "", project: str | None = None) -> Any:
+        return self.call("report_run", tool=tool, task=task, title=title, log=log, project=project)
+
+    def update_run(self, run_id: int, status: str = "running", exit_code: int | None = None) -> Any:
+        return self.call("report_run", run_id=run_id, status=status, exit_code=exit_code)
+
+    def stop_run(self, run_id: int) -> Any:
+        return self.call("stop_run", run_id=run_id)
+
+    def archive_agent(self, agent: str, project: str | None = None, force: bool = False) -> Any:
+        return self.call("archive_agent", action="archive", agent=agent, project=project, force=force)
+
+    def unarchive_agent(self, agent: str, project: str | None = None) -> Any:
+        return self.call("archive_agent", action="unarchive", agent=agent, project=project)
+
+    def archive_inactive(self, project: str | None = None) -> Any:
+        return self.call("archive_agent", action="inactive", project=project)
 
     def register_agent(self, tool: str, session: str | None = None, name: str | None = None,
                        **more: Any) -> Any:

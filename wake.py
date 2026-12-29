@@ -4,18 +4,26 @@ A session that is waiting in its stop hook picks the task up by itself. Otherwis
 this starts the agent in the background with the command for it in
 ~/.agent-board/wake.json. That file is yours alone, never part of a project: it
 decides what a background agent may do without asking.
+
+The agent runs under a small supervisor (this file, run as a script), which puts
+the run on the board, stops it when asked or after an hour, and records how it ended.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
 
 BUSY_MINUTES = 10
+RUN_MINUTES = 60
+CHECK_SECONDS = 5.0
+GRACE_SECONDS = 10
 
 
 def _home() -> Path:
@@ -82,11 +90,78 @@ def wake(board: Any, tool: str, title: str, details: str, creator: str, director
         for key, value in values.items():
             part = part.replace(key, value)
         args.append(part)
-    with log.open("w", encoding="utf-8") as out:
-        # PARK off: a background run ends with its task instead of waiting for more.
-        started = subprocess.Popen(
-            args, cwd=root, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-            start_new_session=True, env={**os.environ, "AGENT_BOARD_URL": board_url, "AGENT_BOARD_PARK": "off"},
-        )
+    spec = {
+        "args": args, "cwd": str(root), "log": str(log), "project": project, "tool": tool, "task": name,
+        "title": title, "url": getattr(board, "url", None), "board_dir": str(getattr(board, "board_dir", "")),
+        "env": {"AGENT_BOARD_URL": board_url, "AGENT_BOARD_PARK": "off"},
+    }
+    started = subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), json.dumps(spec)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+    )
     running.write_text(str(started.pid), encoding="utf-8")
     return f"{name}: started {tool} in the background (pid {started.pid}). Output: {log}"
+
+
+def _end(process: subprocess.Popen) -> None:
+    """End the agent and whatever it started."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(process.pid, sig)
+            process.wait(timeout=GRACE_SECONDS)
+            return
+        except ProcessLookupError:
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def supervise(spec: dict[str, Any], board: Any, run_seconds: float = RUN_MINUTES * 60,
+              check_seconds: float = CHECK_SECONDS) -> str:
+    """Run the agent to its end and keep the board told. Returns how it ended."""
+
+    def report(*values: Any) -> dict[str, Any]:
+        try:
+            return board.update_run(run["id"], *values) if run else {}
+        except Exception:
+            return {}  # A board that is down must not end the agent's work.
+
+    try:
+        run = board.start_run(spec["tool"], spec["task"], spec["title"], spec["log"], project=spec["project"])
+    except Exception:
+        run = None
+    with open(spec["log"], "w", encoding="utf-8") as out:
+        try:
+            # PARK off: a background run ends with its task instead of waiting for more.
+            process = subprocess.Popen(
+                spec["args"], cwd=spec["cwd"], stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                start_new_session=True, env={**os.environ, **spec["env"]},
+            )
+        except OSError as exc:
+            out.write(f"Could not start the agent: {exc}\n")
+            report("failed", 127)
+            return "failed"
+        deadline = time.monotonic() + run_seconds
+        status = None
+        while status is None:
+            try:
+                code = process.wait(timeout=check_seconds)
+                status = "succeeded" if code == 0 else "failed"
+            except subprocess.TimeoutExpired:
+                if report().get("stop_requested") or time.monotonic() >= deadline:
+                    _end(process)
+                    status, code = "stopped", process.poll()
+    report(status, code)
+    return status
+
+
+if __name__ == "__main__":
+    job = json.loads(sys.argv[1])
+    if job["url"]:
+        from remote import RemoteBoard
+
+        supervise(job, RemoteBoard(job["url"], client="board-wake"))
+    else:
+        from store import BoardStore
+
+        supervise(job, BoardStore(job["board_dir"]))

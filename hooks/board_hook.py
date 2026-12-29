@@ -140,7 +140,8 @@ def find_project(cwd: str) -> dict[str, Any] | None:
         url = str(config.get("url") or "http://127.0.0.1:8787")
         if urllib.parse.urlparse(url).hostname not in LOOPBACK:
             return None
-        return {"project": str(config["project"]), "url": url, "wake": config.get("wake") is True}
+        return {"project": str(config["project"]), "url": url, "wake": config.get("wake") is True,
+                "wait": config.get("wait") is not False}
     except (OSError, ValueError, KeyError, AttributeError):
         return None
 
@@ -170,7 +171,8 @@ class Hook:
         self.payload = payload
         self.cwd = cwd_of(payload)
         self.project = config["project"]
-        self.wake = bool(config.get("wake"))
+        # "wait": false keeps background starts but never holds an open session.
+        self.wake = bool(config.get("wake")) and config.get("wait") is not False
         self.board = RemoteBoard(config["url"], client=f"hook:{tool}", timeout=4.0)
         self.session = str(payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId") or "")
         self.session = _safe(self.session) if self.session else ""
@@ -259,6 +261,20 @@ class Hook:
         if not lines:
             return ""
         return "\n".join([FRAMING, *lines, f"Read and reply as '{self.agent}' on project '{self.project}'."])
+
+    def recent_work(self) -> str:
+        """One line on what this tool's agents reported this week."""
+        try:
+            tools = self.board.activity(project=self.project, hours=7 * 24)["tools"]
+        except BoardError:
+            return ""  # An older board server has no activity.
+        for row in tools:
+            if row["tool"] == self.tool and (row["done"] or row["blocked"]):
+                return (
+                    f"Board activity, last 7 days: {self.tool} agents reported {row['done']} tasks done, "
+                    f"{row['blocked']} blocked and {row['tests_passed']} with passing tests."
+                )
+        return ""
 
     def poll_due(self) -> bool:
         state = _load(self.state_name)
@@ -409,6 +425,8 @@ class Hook:
         if session_start:
             self.board.heartbeat(self.agent, project=self.project, tool=self.tool, **self.where())
         parts = [claimed, self.news(session_start), self.limit_warning()]
+        if session_start:
+            parts.append(self.recent_work())
         return "\n\n".join(p for p in parts if p)
 
     def introduced(self, text: str, session_start: bool) -> str:
