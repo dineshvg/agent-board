@@ -15,9 +15,15 @@ python3 hooks/install.py
 
 Create `.agents/board.json` in the project's main checkout. The hooks do nothing without it.
 
-```json
-{ "project": "my-repo", "url": "http://127.0.0.1:8787" }
+```bash
+mkdir -p .agents && cp /path/to/agent-board/examples/board.json .agents/board.json
 ```
+
+```json
+{ "project": "my-repo", "url": "http://127.0.0.1:8787", "wake": true }
+```
+
+Change `project` to your repository's name. `wake` lets `agy` and Copilot [stay listening](handoffs.md#staying-awake-wake) while they have a task; set it to `false` if their sessions should stop as usual.
 
 ## 3. Add the skills
 
@@ -35,15 +41,25 @@ cp -R $AB/examples/skills/. .claude/skills/   # Claude Code
 cp -R $AB/examples/skills/. .agents/skills/   # Antigravity and others
 ```
 
-## 4. Optional: an always-on rule
+## 4. An always-on rule
 
-Skills load when the agent thinks they apply. To make the board a standing rule, add a few lines to the project's instruction file (`CLAUDE.md`, `AGENTS.md` or a rule in `.agents/rules/`):
+Skills load when the agent thinks they apply. To make the board a standing rule, copy the example rule and replace its placeholders:
 
-```markdown
-Coordinate with other agents through the agent board. Follow the `agent-board` skill,
-and `agent-handoff` near a usage limit or when taking over work. Use the agent name
-the board gives you.
+```bash
+mkdir -p .agents/rules && cp $AB/examples/rules/agent-message-board.md .agents/rules/
 ```
+
+`.agents/rules/` is read by Antigravity. For the others, point to it from the project's instruction file (`CLAUDE.md` or `AGENTS.md`).
+
+## 5. Give a session its work
+
+Put each agent's task on the board and address it, so that its session stays listening:
+
+```bash
+./board.py -p my-repo task add --from human --to copilot "Write the UI notes"
+```
+
+Then start the session with the [example prompt](../examples/prompts/start-agent.md).
 
 ## Git
 

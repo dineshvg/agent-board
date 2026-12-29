@@ -9,6 +9,10 @@ set in AGENT_BOARD_AGENT.
 It tells an agent about board messages and handoffs, warns it before its usage
 limit, hands its work over when the limit is reached and wakes an idle agent.
 
+Claude Code is woken by a background hook. agy and Copilot have no such thing, so
+in a project with "wake": true their stop hook waits ("parks") while they have a
+task, and continues the session when a message arrives.
+
 It only acts in a project that opted in with .agents/board.json in its main
 checkout, only talks to a board on this computer, sends file names but never
 file contents, and never blocks the agent: any problem ends in silence.
@@ -42,6 +46,7 @@ USAGE_SECONDS = 300
 USAGE_STEP = 5.0
 WAIT_SECONDS = 60
 WATCH_SECONDS = 8 * 60 * 60
+PARK_SECONDS = 30 * 60
 MAX_WAKES_PER_HOUR = 10
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 LIMIT_RE = re.compile(
@@ -126,7 +131,7 @@ def _git(cwd: str, *args: str) -> str:
     return done.stdout.rstrip("\n") if done.returncode == 0 else ""
 
 
-def find_project(cwd: str) -> dict[str, str] | None:
+def find_project(cwd: str) -> dict[str, Any] | None:
     """The opt-in file of the repository that cwd belongs to, also from a worktree."""
     common = _git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
     root = Path(common).parent if common else Path(cwd)
@@ -135,7 +140,7 @@ def find_project(cwd: str) -> dict[str, str] | None:
         url = str(config.get("url") or "http://127.0.0.1:8787")
         if urllib.parse.urlparse(url).hostname not in LOOPBACK:
             return None
-        return {"project": str(config["project"]), "url": url}
+        return {"project": str(config["project"]), "url": url, "wake": config.get("wake") is True}
     except (OSError, ValueError, KeyError, AttributeError):
         return None
 
@@ -160,11 +165,12 @@ def _safe(name: str) -> str:
 
 
 class Hook:
-    def __init__(self, tool: str, payload: dict[str, Any], config: dict[str, str]) -> None:
+    def __init__(self, tool: str, payload: dict[str, Any], config: dict[str, Any]) -> None:
         self.tool = tool
         self.payload = payload
         self.cwd = cwd_of(payload)
         self.project = config["project"]
+        self.wake = bool(config.get("wake"))
         self.board = RemoteBoard(config["url"], client=f"hook:{tool}", timeout=4.0)
         self.session = str(payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId") or "")
         self.session = _safe(self.session) if self.session else ""
@@ -447,6 +453,44 @@ class Hook:
                 time.sleep(30)
         return ""
 
+    # -- parking: waiting inside the stop hook ----------------------------------
+
+    def has_task(self) -> bool:
+        """Whether an open task names this agent or its tool."""
+        mine = (self.agent, self.tool)
+        return any(
+            task.get("claimed_by") == self.agent or task.get("assigned_to") in mine
+            for task in self.board.list_tasks(project=self.project)
+        )
+
+    def _park_file(self) -> Path:
+        return HOME / "state" / f"park-{self.state_name}.pid"
+
+    def unpark(self) -> None:
+        """The session is busy again, so a hook still waiting for it has to give up."""
+        self._park_file().unlink(missing_ok=True)
+
+    def park(self) -> str:
+        """Wait for news while there is work to wait for. "" lets the session stop."""
+        if not (self.wake and self.has_task()):
+            return ""
+        marker = self._park_file()
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(str(os.getpid()), encoding="utf-8")
+        parent = os.getppid()
+
+        def still_wanted() -> bool:
+            try:
+                return os.getppid() == parent and marker.read_text(encoding="utf-8") == str(os.getpid())
+            except OSError:
+                return False
+
+        try:
+            return self.wait(still_wanted, time.time() + PARK_SECONDS)
+        finally:
+            if still_wanted():
+                self.unpark()
+
 
 def cwd_of(payload: dict[str, Any]) -> str:
     paths = payload.get("workspacePaths") or []
@@ -514,6 +558,7 @@ def _claude(hook: Hook, event: str) -> int:
 
 def _agy(hook: Hook, event: str) -> int:
     if event in ("session-start", "pre-invocation"):
+        hook.unpark()
         text = hook.context(session_start=event == "session-start")
         text = hook.introduced(text, event == "session-start")
         steps = [{"systemMessage": {"systemMessage": text}}] if text else []
@@ -527,10 +572,14 @@ def _agy(hook: Hook, event: str) -> int:
             hook.identify()
             now = time.time()
             hook.limit_reached(resets_at_from(error, now) or (usage[1] if usage else None))
-    elif not hook.payload.get("continuationActive"):
+    elif hook.payload.get("terminationReason") != "USER_CANCELED":
         hook.identify()
-        text = hook.introduced(hook.news(), False)
+        # After a continuation only parking delivers more, which is counted and limited.
+        text = "" if hook.payload.get("continuationActive") else hook.news()
+        if not text and hook.payload.get("fullyIdle") is not False:
+            text = hook.park()
         if text:
+            text = hook.introduced(text, False)
             answer = {"decision": "continue", "reason": text}
     print(json.dumps(answer))
     return 0
@@ -586,6 +635,8 @@ def _codex(hook: Hook, event: str) -> int:
 
 
 def _copilot(hook: Hook, event: str) -> int:
+    if event in ("session-start", "post-tool", "prompt", "session-end"):
+        hook.unpark()
     if event in ("session-start", "post-tool"):
         text = hook.introduced(hook.context(session_start=event == "session-start"), event == "session-start")
         if text:
@@ -596,11 +647,12 @@ def _copilot(hook: Hook, event: str) -> int:
         if is_limit_message(message):
             hook.identify()
             hook.limit_reached(resets_at_from(message, time.time()))
-    elif event == "stop" and not hook.payload.get("stop_hook_active"):
+    elif event == "stop":
         hook.identify()
-        text = hook.introduced(hook.news(), False)
+        text = "" if hook.payload.get("stop_hook_active") else hook.news()
+        text = text or hook.park()
         if text:
-            print(json.dumps({"decision": "block", "reason": text}))
+            print(json.dumps({"decision": "block", "reason": hook.introduced(text, False)}))
     elif event == "session-end":
         hook.end()
     return 0

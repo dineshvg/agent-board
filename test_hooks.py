@@ -312,6 +312,83 @@ class HookTests(unittest.TestCase):
         self.assertEqual((code, out), (0, ""))
 
 
+    # -- parking ----------------------------------------------------------------
+
+    def _wake(self) -> None:
+        path = self.repo / ".agents" / "board.json"
+        path.write_text(json.dumps(json.loads(path.read_text()) | {"wake": True}))
+
+    def _task(self, tool: str) -> None:
+        self.store.create_task("claude", "do it", assigned_to=tool)
+
+    def _send_later(self, recipient: str, body: str) -> None:
+        def later() -> None:
+            time.sleep(0.5)
+            self.store.send_message("claude", recipient, body)
+
+        threading.Thread(target=later).start()
+
+    def test_agy_parks_while_it_has_a_task_and_continues_on_a_message(self) -> None:
+        self._wake()
+        self._task("agy")
+        self.run_hook("agy", "pre-invocation", conversationId="c1")
+        for continuation in (False, True):
+            self._send_later("agy", f"next step {continuation}")
+            _, out, _ = self.run_hook("agy", "stop", conversationId="c1", continuationActive=continuation,
+                                      fullyIdle=True, terminationReason="NO_TOOL_CALL")
+            self.assertEqual(json.loads(out)["decision"], "continue")
+            self.assertIn(f"next step {continuation}", json.loads(out)["reason"])
+
+    def test_no_parking_without_opt_in_task_or_after_a_cancel(self) -> None:
+        def stop(**payload: object) -> dict[str, object]:
+            return json.loads(self.run_hook("agy", "stop", conversationId="c1", **payload)[1])
+
+        self.run_hook("agy", "pre-invocation", conversationId="c1")
+        with mock.patch.object(board_hook.Hook, "wait", side_effect=AssertionError("parked")):
+            self._task("agy")
+            self.assertEqual(stop(), {"decision": "stop"})  # not opted in
+            self._wake()
+            self.assertEqual(stop(terminationReason="USER_CANCELED"), {"decision": "stop"})
+            self.assertEqual(stop(fullyIdle=False), {"decision": "stop"})
+            self.store.update_task("claude", 1, "done")
+            self.assertEqual(stop(), {"decision": "stop"})  # no open task
+
+    def test_parking_ends_after_its_time(self) -> None:
+        self._wake()
+        self._task("copilot")
+        with mock.patch.object(board_hook, "PARK_SECONDS", 0.6):
+            _, out, _ = self.run_hook("copilot", "stop", sessionId="p1")
+        self.assertEqual(out, "")
+
+    def test_a_new_prompt_ends_a_waiting_hook(self) -> None:
+        self._wake()
+        self._task("copilot")
+
+        def later() -> None:
+            time.sleep(0.5)
+            for marker in (board_hook.HOME / "state").glob("park-*.pid"):
+                marker.unlink()
+
+        threading.Thread(target=later).start()
+        with mock.patch.object(board_hook, "PARK_SECONDS", 30):
+            started = time.time()
+            _, out, _ = self.run_hook("copilot", "stop", sessionId="p1")
+        self.assertEqual(out, "")
+        self.assertLess(time.time() - started, 10)
+
+    def test_copilot_shapes(self) -> None:
+        self._wake()
+        self._task("copilot")
+        _, out, _ = self.run_hook("copilot", "session-start", sessionId="p1")
+        self.assertIn("on the agent board", json.loads(out)["additionalContext"])
+        self.store.send_message("claude", "copilot", "ping")
+        self.assertIn("ping", json.loads(self.run_hook("copilot", "post-tool", sessionId="p1")[1])["additionalContext"])
+        self._send_later("copilot", "your turn")
+        answer = json.loads(self.run_hook("copilot", "stop", sessionId="p1")[1])
+        self.assertEqual(answer["decision"], "block")
+        self.assertIn("your turn", answer["reason"])
+
+
 class TokenHookTests(unittest.TestCase):
     def test_a_hook_reaches_a_board_that_needs_a_token(self) -> None:
         token = "test-token-0123456789"
@@ -368,6 +445,10 @@ class InstallTests(unittest.TestCase):
             self.assertEqual((len(codex_hooks["Stop"]), len(codex_hooks["PostModelRequest"])), (2, 1))
             copilot = home / ".copilot" / "hooks" / "agent-board.json"
             self.assertEqual(json.loads(copilot.read_text())["version"], 1)
+            stop = json.loads(copilot.read_text())["hooks"]["agentStop"][0]
+            self.assertGreater(stop["timeoutSec"], board_hook.PARK_SECONDS)
+            agy = json.loads((home / ".gemini" / "config" / "hooks.json").read_text())["agent-board"]
+            self.assertGreater(agy["Stop"][0]["timeout"], board_hook.PARK_SECONDS)
             self.assertLessEqual(codex_hooks["SessionEnd"][0]["hooks"][0]["timeout"], 3)
             self.assertTrue((home / ".agent-board" / "hooks" / "board_hook.py").exists())
             plugin = (home / ".config" / "opencode" / "plugins" / "agent-board.js").read_text()
