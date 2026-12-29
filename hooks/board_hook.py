@@ -10,8 +10,8 @@ It tells an agent about board messages and handoffs, warns it before its usage
 limit, hands its work over when the limit is reached and wakes an idle agent.
 
 Claude Code is woken by a background hook. agy and Copilot have no such thing, so
-in a project with "wake": true their stop hook waits ("parks") while they have a
-task, and continues the session when a message arrives.
+in a project with "wake": true their stop hook waits ("parks") and continues the
+session when a message or a new task arrives.
 
 It only acts in a project that opted in with .agents/board.json in its main
 checkout, only talks to a board on this computer, sends file names but never
@@ -46,7 +46,7 @@ USAGE_SECONDS = 300
 USAGE_STEP = 5.0
 WAIT_SECONDS = 60
 WATCH_SECONDS = 8 * 60 * 60
-PARK_SECONDS = 30 * 60
+PARK_SECONDS = 8 * 60 * 60
 MAX_WAKES_PER_HOUR = 10
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 LIMIT_RE = re.compile(
@@ -423,14 +423,20 @@ class Hook:
 
     # -- idle -------------------------------------------------------------------
 
-    def wait(self, still_wanted: Any, deadline: float) -> str:
-        """Block until something important arrives. Returns "" when no longer wanted."""
+    def wait(self, still_wanted: Any, deadline: float, look: Any = None) -> str:
+        """Block until something important arrives. Returns "" when no longer wanted.
+
+        look is asked between messages and ends the wait with whatever it finds.
+        """
         since = _load(self.state_name).get("seen_id")
         if since is None:
             since = self.board.get_status(project=self.project)["last_message_id"]
         while still_wanted() and time.time() < deadline:
             since = max(since, _load(self.state_name).get("seen_id", 0))
             try:
+                found = look() if look else ""
+                if found:
+                    return found if still_wanted() and self._count_wake() else ""
                 messages = self.board.wait_for_message(
                     self.agent, timeout_seconds=WAIT_SECONDS, since_id=since,
                     important_only=True, project=self.project,
@@ -443,25 +449,35 @@ class Hook:
                     continue
                 if not still_wanted():
                     break
-                state = _load(self.state_name)
-                wakes = [t for t in state.get("wakes", []) if time.time() - t < 3600]
-                if len(wakes) >= MAX_WAKES_PER_HOUR:
-                    return ""
-                _save(self.state_name, state | {"wakes": [*wakes, time.time()]})
-                return self.news()
+                return self.news() if self._count_wake() else ""
             except BoardError:
                 time.sleep(30)
         return ""
 
+    def _count_wake(self) -> bool:
+        """Note one more wake-up. False when this hour has had enough of them."""
+        state = _load(self.state_name)
+        wakes = [t for t in state.get("wakes", []) if time.time() - t < 3600]
+        if len(wakes) >= MAX_WAKES_PER_HOUR:
+            return False
+        _save(self.state_name, state | {"wakes": [*wakes, time.time()]})
+        return True
+
     # -- parking: waiting inside the stop hook ----------------------------------
 
-    def has_task(self) -> bool:
-        """Whether an open task names this agent or its tool."""
-        mine = (self.agent, self.tool)
-        return any(
-            task.get("claimed_by") == self.agent or task.get("assigned_to") in mine
-            for task in self.board.list_tasks(project=self.project)
-        )
+    def new_task(self) -> str:
+        """A task for this agent or its tool that can be started and wasn't offered yet."""
+        tasks = self.board.list_tasks(include_closed=True, project=self.project)
+        done = {task["name"] for task in tasks if task["status"] == "done"}
+        offered = _load(self.state_name).get("offered", [])
+        for task in tasks:
+            if (task["status"] == "open" and task.get("assigned_to") in (self.agent, self.tool)
+                    and task["id"] not in offered and done.issuperset(task.get("blocked_by") or [])):
+                _save(self.state_name, _load(self.state_name) | {"offered": [*offered, task["id"]]})
+                details = f"\n{task['details']}" if task.get("details") else ""
+                return (f"{FRAMING}\nA task is waiting for you on the board: {task['name']}, \"{task['title']}\". "
+                        f"Claim it and start, within the repository rules.{details}")
+        return ""
 
     def _park_file(self) -> Path:
         return HOME / "state" / f"park-{self.state_name}.pid"
@@ -471,8 +487,8 @@ class Hook:
         self._park_file().unlink(missing_ok=True)
 
     def park(self) -> str:
-        """Wait for news while there is work to wait for. "" lets the session stop."""
-        if not (self.wake and self.has_task()):
+        """Wait for a message or a task, in a project that wants that. "" lets the session stop."""
+        if not self.wake:
             return ""
         marker = self._park_file()
         marker.parent.mkdir(parents=True, exist_ok=True)
@@ -486,7 +502,7 @@ class Hook:
                 return False
 
         try:
-            return self.wait(still_wanted, time.time() + PARK_SECONDS)
+            return self.wait(still_wanted, time.time() + PARK_SECONDS, self.new_task)
         finally:
             if still_wanted():
                 self.unpark()

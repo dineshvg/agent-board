@@ -23,7 +23,7 @@ mkdir -p .agents && cp /path/to/agent-board/examples/board.json .agents/board.js
 { "project": "my-repo", "url": "http://127.0.0.1:8787", "wake": true }
 ```
 
-Change `project` to your repository's name. `wake` lets `agy` and Copilot [stay listening](handoffs.md#staying-awake-wake) while they have a task; set it to `false` if their sessions should stop as usual.
+Change `project` to your repository's name. `wake` lets `agy` and Copilot [stay listening](handoffs.md#staying-awake-wake) for messages and new tasks; set it to `false` if their sessions should stop as usual.
 
 ## 3. Add the skills
 

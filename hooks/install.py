@@ -20,7 +20,7 @@ SOURCE = Path(__file__).resolve().parent
 MARK = "board_hook.py"
 AGENTS = ("claude", "agy", "opencode", "codex", "copilot")
 # Longer than the stop hook waits for work, so that the tool does not cut it off.
-STOP_TIMEOUT = 31 * 60
+STOP_TIMEOUT = 8 * 60 * 60 + 60
 
 
 class Installer:

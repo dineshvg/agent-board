@@ -328,9 +328,8 @@ class HookTests(unittest.TestCase):
 
         threading.Thread(target=later).start()
 
-    def test_agy_parks_while_it_has_a_task_and_continues_on_a_message(self) -> None:
+    def test_a_parked_agy_continues_on_each_message(self) -> None:
         self._wake()
-        self._task("agy")
         self.run_hook("agy", "pre-invocation", conversationId="c1")
         for continuation in (False, True):
             self._send_later("agy", f"next step {continuation}")
@@ -339,7 +338,7 @@ class HookTests(unittest.TestCase):
             self.assertEqual(json.loads(out)["decision"], "continue")
             self.assertIn(f"next step {continuation}", json.loads(out)["reason"])
 
-    def test_no_parking_without_opt_in_task_or_after_a_cancel(self) -> None:
+    def test_no_parking_without_opt_in_or_after_a_cancel(self) -> None:
         def stop(**payload: object) -> dict[str, object]:
             return json.loads(self.run_hook("agy", "stop", conversationId="c1", **payload)[1])
 
@@ -350,19 +349,39 @@ class HookTests(unittest.TestCase):
             self._wake()
             self.assertEqual(stop(terminationReason="USER_CANCELED"), {"decision": "stop"})
             self.assertEqual(stop(fullyIdle=False), {"decision": "stop"})
-            self.store.update_task("claude", 1, "done")
-            self.assertEqual(stop(), {"decision": "stop"})  # no open task
+
+    def test_an_idle_session_starts_a_task_that_is_given_later(self) -> None:
+        self._wake()
+        self.run_hook("copilot", "session-start", sessionId="p1")
+
+        def later() -> None:
+            time.sleep(0.5)
+            self.store.create_task("claude", "write the notes", assigned_to="copilot", details="only notes.md")
+
+        threading.Thread(target=later).start()
+        answer = json.loads(self.run_hook("copilot", "stop", sessionId="p1")[1])
+        self.assertEqual(answer["decision"], "block")
+        self.assertIn("write the notes", answer["reason"])
+        self.assertIn("only notes.md", answer["reason"])
+        with mock.patch.object(board_hook, "PARK_SECONDS", 0.6):  # Offered once, even if left open.
+            self.assertEqual(self.run_hook("copilot", "stop", sessionId="p1", stop_hook_active=True)[1], "")
+
+    def test_a_task_that_waits_on_another_is_not_offered(self) -> None:
+        self._wake()
+        first = self.store.create_task("claude", "first", assigned_to="claude")
+        self.store.create_task("claude", "second", assigned_to="copilot", blocked_by=[first["name"]])
+        self.run_hook("copilot", "session-start", sessionId="p1")
+        with mock.patch.object(board_hook, "PARK_SECONDS", 0.6):
+            self.assertEqual(self.run_hook("copilot", "stop", sessionId="p1")[1], "")
 
     def test_parking_ends_after_its_time(self) -> None:
         self._wake()
-        self._task("copilot")
         with mock.patch.object(board_hook, "PARK_SECONDS", 0.6):
             _, out, _ = self.run_hook("copilot", "stop", sessionId="p1")
         self.assertEqual(out, "")
 
     def test_a_new_prompt_ends_a_waiting_hook(self) -> None:
         self._wake()
-        self._task("copilot")
 
         def later() -> None:
             time.sleep(0.5)
@@ -378,7 +397,6 @@ class HookTests(unittest.TestCase):
 
     def test_copilot_shapes(self) -> None:
         self._wake()
-        self._task("copilot")
         _, out, _ = self.run_hook("copilot", "session-start", sessionId="p1")
         self.assertIn("on the agent board", json.loads(out)["additionalContext"])
         self.store.send_message("claude", "copilot", "ping")

@@ -58,7 +58,7 @@ Claude Code, Antigravity, OpenCode, Codex and Copilot CLI get new messages and h
 
 ## Staying awake
 
-With `"wake": true` in `.agents/board.json`, an Antigravity or Copilot CLI session that has an unfinished task waits at the end of its turn and continues when a message arrives. So keep your task's status right: `done` when finished, which lets the session stop. To reach a waiting agent, send to its name or its tool. To give it work, create the task with `--to <agent or tool>` before its turn ends.
+With `"wake": true` in `.agents/board.json`, an Antigravity or Copilot CLI session waits at the end of its turn instead of stopping. It continues when a message arrives or a task for its name or tool can be started. To give a waiting agent work, create the task with `--to <agent or tool>` and put the instructions in `--details`.
 
 ## Rules
 
