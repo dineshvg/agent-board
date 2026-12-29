@@ -26,6 +26,7 @@ os.environ.pop("AGENT_BOARD_TOKEN", None)
 
 import board_hook  # noqa: E402
 import install  # noqa: E402
+import wake as wake_module  # noqa: E402
 from store import BoardStore  # noqa: E402
 from web_server import make_handler  # noqa: E402
 
@@ -312,6 +313,131 @@ class HookTests(unittest.TestCase):
         self.assertEqual((code, out), (0, ""))
 
 
+    # -- parking ----------------------------------------------------------------
+
+    def _wake(self) -> None:
+        path = self.repo / ".agents" / "board.json"
+        path.write_text(json.dumps(json.loads(path.read_text()) | {"wake": True}))
+
+    def _task(self, tool: str) -> None:
+        self.store.create_task("claude", "do it", assigned_to=tool)
+
+    def _send_later(self, recipient: str, body: str) -> None:
+        def later() -> None:
+            time.sleep(0.5)
+            self.store.send_message("claude", recipient, body)
+
+        threading.Thread(target=later).start()
+
+    def test_a_parked_agy_continues_on_each_message(self) -> None:
+        self._wake()
+        self.run_hook("agy", "pre-invocation", conversationId="c1")
+        for continuation in (False, True):
+            self._send_later("agy", f"next step {continuation}")
+            _, out, _ = self.run_hook("agy", "stop", conversationId="c1", continuationActive=continuation,
+                                      fullyIdle=True, terminationReason="NO_TOOL_CALL")
+            self.assertEqual(json.loads(out)["decision"], "continue")
+            self.assertIn(f"next step {continuation}", json.loads(out)["reason"])
+
+    def test_no_parking_without_opt_in_or_after_a_cancel(self) -> None:
+        def stop(**payload: object) -> dict[str, object]:
+            return json.loads(self.run_hook("agy", "stop", conversationId="c1", **payload)[1])
+
+        self.run_hook("agy", "pre-invocation", conversationId="c1")
+        with mock.patch.object(board_hook.Hook, "wait", side_effect=AssertionError("parked")):
+            self._task("agy")
+            self.assertEqual(stop(), {"decision": "stop"})  # not opted in
+            self._wake()
+            self.assertEqual(stop(terminationReason="USER_CANCELED"), {"decision": "stop"})
+            self.assertEqual(stop(fullyIdle=False), {"decision": "stop"})
+
+    def test_an_idle_session_starts_a_task_that_is_given_later(self) -> None:
+        self._wake()
+        self.run_hook("copilot", "session-start", sessionId="p1")
+
+        def later() -> None:
+            time.sleep(0.5)
+            self.store.create_task("claude", "write the notes", assigned_to="copilot", details="only notes.md")
+
+        threading.Thread(target=later).start()
+        answer = json.loads(self.run_hook("copilot", "stop", sessionId="p1")[1])
+        self.assertEqual(answer["decision"], "block")
+        self.assertIn("write the notes", answer["reason"])
+        self.assertIn("only notes.md", answer["reason"])
+        with mock.patch.object(board_hook, "PARK_SECONDS", 0.6):  # Offered once, even if left open.
+            self.assertEqual(self.run_hook("copilot", "stop", sessionId="p1", stop_hook_active=True)[1], "")
+
+    def test_a_task_that_waits_on_another_is_not_offered(self) -> None:
+        self._wake()
+        first = self.store.create_task("claude", "first", assigned_to="claude")
+        self.store.create_task("claude", "second", assigned_to="copilot", blocked_by=[first["name"]])
+        self.run_hook("copilot", "session-start", sessionId="p1")
+        with mock.patch.object(board_hook, "PARK_SECONDS", 0.6):
+            self.assertEqual(self.run_hook("copilot", "stop", sessionId="p1")[1], "")
+
+    def test_parking_ends_after_its_time(self) -> None:
+        self._wake()
+        with mock.patch.object(board_hook, "PARK_SECONDS", 0.6):
+            _, out, _ = self.run_hook("copilot", "stop", sessionId="p1")
+        self.assertEqual(out, "")
+
+    def test_a_new_prompt_ends_a_waiting_hook(self) -> None:
+        self._wake()
+
+        def later() -> None:
+            time.sleep(0.5)
+            for marker in (board_hook.HOME / "state").glob("park-*.pid"):
+                marker.unlink()
+
+        threading.Thread(target=later).start()
+        with mock.patch.object(board_hook, "PARK_SECONDS", 30):
+            started = time.time()
+            _, out, _ = self.run_hook("copilot", "stop", sessionId="p1")
+        self.assertEqual(out, "")
+        self.assertLess(time.time() - started, 10)
+
+    def test_copilot_shapes(self) -> None:
+        self._wake()
+        _, out, _ = self.run_hook("copilot", "session-start", sessionId="p1")
+        self.assertIn("on the agent board", json.loads(out)["additionalContext"])
+        self.store.send_message("claude", "copilot", "ping")
+        self.assertIn("ping", json.loads(self.run_hook("copilot", "post-tool", sessionId="p1")[1])["additionalContext"])
+        self._send_later("copilot", "your turn")
+        answer = json.loads(self.run_hook("copilot", "stop", sessionId="p1")[1])
+        self.assertEqual(answer["decision"], "block")
+        self.assertIn("your turn", answer["reason"])
+
+
+    def test_wake_starts_an_agent_only_when_none_is_waiting_and_as_the_user_allows(self) -> None:
+        home = Path(self._tmp.name) / "wakehome"
+        home.mkdir()
+        self._wake()
+
+        def give(title: str) -> str:
+            return wake_module.wake(self.store, "copilot", title, "only notes.md", "claude", self.repo,
+                                    "http://127.0.0.1:1", Path("/x/board.py"))
+
+        with mock.patch.dict(os.environ, {"AGENT_BOARD_HOME": str(home)}):
+            self.assertIn("has no command", give("first"))
+            seen = home / "seen"
+            script = f"import os,sys; open({str(seen)!r},'w').write(os.environ['AGENT_BOARD_PARK']+' '+sys.argv[1])"
+            (home / "wake.json").write_text(json.dumps({"copilot": [sys.executable, "-c", script, "{prompt}"]}))
+            self.assertIn("started copilot", give("second"))
+            for _ in range(100):
+                if seen.exists() and seen.read_text():
+                    break
+                time.sleep(0.05)
+            self.assertIn("off ", seen.read_text())
+            self.assertIn("only notes.md", seen.read_text())
+            (home / "state" / "park-repo-copilot-s1.pid").write_text(str(os.getpid()))
+            self.assertIn("waiting copilot", give("third"))
+        self.assertEqual(len(self.store.list_tasks()), 3)
+
+    def test_wake_needs_the_project_to_opt_in(self) -> None:
+        with self.assertRaises(ValueError):
+            wake_module.wake(self.store, "copilot", "t", "", "claude", self.repo, "u", Path("/x/board.py"))
+
+
 class TokenHookTests(unittest.TestCase):
     def test_a_hook_reaches_a_board_that_needs_a_token(self) -> None:
         token = "test-token-0123456789"
@@ -368,6 +494,10 @@ class InstallTests(unittest.TestCase):
             self.assertEqual((len(codex_hooks["Stop"]), len(codex_hooks["PostModelRequest"])), (2, 1))
             copilot = home / ".copilot" / "hooks" / "agent-board.json"
             self.assertEqual(json.loads(copilot.read_text())["version"], 1)
+            stop = json.loads(copilot.read_text())["hooks"]["agentStop"][0]
+            self.assertGreater(stop["timeoutSec"], board_hook.PARK_SECONDS)
+            agy = json.loads((home / ".gemini" / "config" / "hooks.json").read_text())["agent-board"]
+            self.assertGreater(agy["Stop"][0]["timeout"], board_hook.PARK_SECONDS)
             self.assertLessEqual(codex_hooks["SessionEnd"][0]["hooks"][0]["timeout"], 3)
             self.assertTrue((home / ".agent-board" / "hooks" / "board_hook.py").exists())
             plugin = (home / ".config" / "opencode" / "plugins" / "agent-board.js").read_text()

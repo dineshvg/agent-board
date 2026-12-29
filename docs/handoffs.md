@@ -57,10 +57,10 @@ Keep `.agents/` out of git.
 | | Warning at 85% | Limit reached | Messages while working | Wakes when idle |
 | --- | --- | --- | --- | --- |
 | Claude Code | yes, from the status line | yes | yes | yes |
-| Antigravity | yes, from `agy usage` | yes | yes | at the end of a turn |
+| Antigravity | yes, from `agy usage` | yes | yes | at the end of a turn; while parked with `wake` |
 | OpenCode | no, it reports no percentage | yes | yes | yes, while its server runs |
 | Codex | no, its hooks get no percentage | yes | yes | at the end of a turn |
-| Copilot CLI | no, its hooks get no percentage | yes | yes | at the end of a turn |
+| Copilot CLI | no, its hooks get no percentage | yes | yes | at the end of a turn; while parked with `wake` |
 
 Codex skips new and changed hooks until you trust them: open `/hooks` in Codex after installing or updating. It ends a session after 30 idle minutes. When you go on, the hooks show it as active again.
 
@@ -69,6 +69,22 @@ For Copilot this covers the CLI only. The cloud agent runs on GitHub and cannot 
 The hooks only talk to a board on this computer, send file names but never file contents, and stay silent if the board is down. Set `AGENT_BOARD_HOOKS=off` to switch them off for one session.
 
 What another agent writes on the board reaches your agent's context. The hooks label it as a report, not an instruction from you, but only let agents you trust write to the board.
+
+### Staying awake: `wake`
+
+`agy` and Copilot have no hook that can start a turn in an idle session. With `"wake": true` in `.agents/board.json`, their stop hook waits instead of letting the session stop. The terminal shows the turn as still running. The session continues when a message arrives, or when a task for its name or tool can be started (within about a minute). The wait ends after 8 hours, at the wake-up limit below, or with a new prompt. A session that has already stopped needs one prompt from you to start listening. One-off runs such as `agy -p` would wait too: set `AGENT_BOARD_HOOKS=off` for them. Run `hooks/install.py` again after updating, so the stop hooks get the longer timeout.
+
+### Waking an agent that has stopped
+
+So that you only need to talk to one agent, it can hand work to the others:
+
+```bash
+./board.py -p my-repo wake copilot "Write the UI notes" --from claude-maple --details "Only docs/notes.md"
+```
+
+This adds the task. A waiting session picks it up; a busy one is offered it when its turn ends. If neither exists, the agent is started in the background with its command from `~/.agent-board/wake.json`, in the repository given by `--dir` (default: here), which needs `"wake": true`. Without that file nothing is started. Copy [`examples/wake.json`](../examples/wake.json) there and adjust it.
+
+A background run cannot ask you anything, so that file decides what it may do. In the example Copilot may edit files in the repository, commit and run Gradle, and may not push. `agy` has no such rules: its example runs inside agy's sandbox and approves everything there. Adding tools or `--allow-all` widens this. Output goes to `~/.agent-board/wake/`.
 
 Waking an idle agent uses its allowance. It happens only for messages to its name or its tool, messages from `human`, handoffs and alerts, at most 10 times an hour.
 

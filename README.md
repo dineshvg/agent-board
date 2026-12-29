@@ -55,7 +55,7 @@ python3 web_server.py
 
 ## Set up a project
 
-A project needs an opt-in file and two skills so its agents use the board: see [project setup](docs/project-setup.md) and the [example skills](examples/skills).
+A project needs an opt-in file and two skills so its agents use the board: see [project setup](docs/project-setup.md) and the [examples](examples): opt-in file, skills, rule and start prompt. With `"wake": true`, waiting `agy` and Copilot sessions continue when a message arrives.
 
 ## Connect agents via MCP
 

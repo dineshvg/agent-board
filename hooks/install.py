@@ -19,6 +19,8 @@ from typing import Any
 SOURCE = Path(__file__).resolve().parent
 MARK = "board_hook.py"
 AGENTS = ("claude", "agy", "opencode", "codex", "copilot")
+# Longer than the stop hook waits for work, so that the tool does not cut it off.
+STOP_TIMEOUT = 8 * 60 * 60 + 60
 
 
 class Installer:
@@ -109,13 +111,13 @@ class Installer:
         before = json.dumps(data, sort_keys=True)
         data.pop("agent-board", None)
         if not remove:
-            def entry(event: str) -> list[dict[str, Any]]:
-                return [{"type": "command", "command": self.command("agy", event), "timeout": 30}]
+            def entry(event: str, timeout: int = 30) -> list[dict[str, Any]]:
+                return [{"type": "command", "command": self.command("agy", event), "timeout": timeout}]
 
             data["agent-board"] = {
                 "SessionStart": entry("session-start"),
                 "PreInvocation": entry("pre-invocation"),
-                "Stop": entry("stop"),
+                "Stop": entry("stop", STOP_TIMEOUT),
             }
         if json.dumps(data, sort_keys=True) != before:
             self._write(path, data)
@@ -164,15 +166,16 @@ class Installer:
             path.unlink(missing_ok=True)
             return path
 
-        def entry(event: str) -> list[dict[str, Any]]:
-            return [{"type": "command", "bash": self.command("copilot", event), "timeoutSec": 30}]
+        def entry(event: str, timeout: int = 30) -> list[dict[str, Any]]:
+            return [{"type": "command", "bash": self.command("copilot", event), "timeoutSec": timeout}]
 
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"version": 1, "hooks": {
             "sessionStart": entry("session-start"),
+            "userPromptSubmitted": entry("prompt"),
             "postToolUse": entry("post-tool"),
             "errorOccurred": entry("error"),
-            "agentStop": entry("stop"),
+            "agentStop": entry("stop", STOP_TIMEOUT),
             "sessionEnd": entry("session-end"),
         }}, indent=2) + "\n", encoding="utf-8")
         return path

@@ -8,6 +8,8 @@ import json
 import os
 import secrets
 import sys
+import urllib.parse
+import subprocess
 from pathlib import Path
 
 # Allow invoking as `.agents/board/board.py` from any working directory.
@@ -192,6 +194,13 @@ def build_parser() -> argparse.ArgumentParser:
     tlist.add_argument("--all", action="store_true")
     tlist.add_argument("--json", action="store_true")
 
+    sp = sub.add_parser("wake", help="Give an agent a task and start it if none of its sessions is waiting")
+    sp.add_argument("target", choices=["agy", "copilot", "claude", "opencode", "codex"])
+    sp.add_argument("title")
+    sp.add_argument("--from", dest="creator", required=True)
+    sp.add_argument("--details", default="")
+    sp.add_argument("--dir", default=".", help="Repository to work in")
+
     sp = sub.add_parser("post", help="Send a message to an agent or 'all'")
     sp.add_argument("--from", dest="sender", required=True)
     sp.add_argument("--to", dest="recipient", required=True)
@@ -249,6 +258,20 @@ def _new_token() -> int:
     return 0
 
 
+def _project_url(directory: Path) -> str:
+    """The board named in the .agents/board.json of directory's main checkout, if any."""
+    done = subprocess.run(
+        ["git", "-C", str(directory), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        capture_output=True, text=True,
+    )
+    root = Path(done.stdout.strip()).parent if done.returncode == 0 else directory
+    try:
+        url = str(json.loads((root / ".agents" / "board.json").read_text(encoding="utf-8"))["url"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+    return url if urllib.parse.urlparse(url).hostname in ("127.0.0.1", "localhost", "::1") else ""
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -256,6 +279,9 @@ def main(argv: list[str] | None = None) -> int:
         return _new_token()
     try:
         url = os.environ.get("AGENT_BOARD_URL", "").strip()
+        if not url and not args.board_dir and not os.environ.get("AGENT_BOARD_DIR"):
+            # Without this a project's agent reads an empty database next to this script.
+            url = _project_url(Path.cwd())
         store = RemoteBoard(url) if url and not args.board_dir else BoardStore(args.board_dir)
         proj = args.project
         if args.cmd == "projects":
@@ -328,6 +354,14 @@ def main(argv: list[str] | None = None) -> int:
                     for t in tasks:
                         owner = t["claimed_by"] or t["assigned_to"] or "unassigned"
                         print(f"[{t['project']}] {_task_name(t)} [{t['status']}] ({owner}) {t['title']}")
+        elif args.cmd == "wake":
+            from wake import wake  # Only needed on the computer that runs the agents.
+            try:
+                print(wake(store, args.target, args.title, args.details, args.creator, Path(args.dir).resolve(),
+                           url or "http://127.0.0.1:8787", Path(__file__).resolve()))
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
         elif args.cmd == "post":
             data = store.send_message(args.sender, args.recipient, args.body, args.subject, args.kind, args.reply_to, project=proj)
             _print_json(data) if args.json else print(f"Sent message #{data['id']} in {data['project']} ({data['sender']} -> {data['recipient']})")
